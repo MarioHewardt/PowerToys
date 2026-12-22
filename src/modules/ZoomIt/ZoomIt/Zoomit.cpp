@@ -7815,6 +7815,7 @@ LRESULT APIENTRY MainWndProc(
     static float	zoomLevel;
     static float	zoomTelescopeTarget;
     static ZoomAnimation zoomAnimation;
+    static UINT_PTR	zoomAnimationTimer = 0;
     static BOOLEAN	g_GdiSurfaceStale = TRUE;
     static POINT	cursorPos;
     static POINT	savedCursorPos;
@@ -7893,10 +7894,19 @@ LRESULT APIENTRY MainWndProc(
         }
     };
 
+    // Starts a zoom animation timer and queues its first step. While the GPU presents, each
+    // animating paint queues the next step (see WM_PAINT), so frames follow the display refresh;
+    // the timer remains the cadence for the GDI fallback.
+    const auto startZoomAnimationTimer = [hWnd]( UINT_PTR timerId ) {
+        zoomAnimationTimer = timerId;
+        SetTimer( hWnd, timerId, ZOOM_ANIMATION_FRAME_TIME, NULL );
+        PostMessage( hWnd, WM_USER_ZOOM_ANIMATION_FRAME, timerId, 0 );
+    };
+
     const auto doTelescopingZoomTimer = [hWnd, wParam, lParam, &x, &y]( bool invalidate = true ) {
         if( zoomAnimation.IsActive() )
         {
-            zoomLevel = zoomAnimation.Sample( GetTickCount64() );
+            zoomLevel = zoomAnimation.Sample( ZoomAnimation::NowMilliseconds() );
             if( !zoomAnimation.IsActive() )
             {
                 zoomLevel = zoomTelescopeTarget;
@@ -9438,7 +9448,7 @@ LRESULT APIENTRY MainWndProc(
                         if( g_AnimateZoom )
                         {
                             zoomLevel = 1.0f;
-                            zoomAnimation.Start( zoomLevel, zoomTelescopeTarget, GetTickCount64(),
+                            zoomAnimation.Start( zoomLevel, zoomTelescopeTarget, ZoomAnimation::NowMilliseconds(),
                                                  ZoomAnimation::Duration( zoomLevel, zoomTelescopeTarget, true ) );
                         }
                         else
@@ -9446,7 +9456,7 @@ LRESULT APIENTRY MainWndProc(
                             zoomLevel = zoomTelescopeTarget;
                             zoomAnimation.Stop( zoomLevel );
                         }
-                        SetTimer( hWnd, 1, ZOOM_ANIMATION_FRAME_TIME, NULL );
+                        startZoomAnimationTimer( 1 );
                     }
 
                 } else {
@@ -9460,9 +9470,9 @@ LRESULT APIENTRY MainWndProc(
 
                         // Start telescoping zoom.
                         zoomTelescopeTarget = 1.0;
-                        zoomAnimation.Start( zoomLevel, zoomTelescopeTarget, GetTickCount64(),
+                        zoomAnimation.Start( zoomLevel, zoomTelescopeTarget, ZoomAnimation::NowMilliseconds(),
                                              ZoomAnimation::Duration( zoomLevel, zoomTelescopeTarget, false ) );
-                        SetTimer( hWnd, 2, ZOOM_ANIMATION_FRAME_TIME, NULL );
+                        startZoomAnimationTimer( 2 );
 
                     } else {
 
@@ -9596,7 +9606,7 @@ LRESULT APIENTRY MainWndProc(
                                     zoomTelescopeTarget = zoomTelescopeTarget * 2;
                                 }
                                 if( g_AnimateZoom )
-                                    zoomLevel = zoomAnimation.Retarget( zoomTelescopeTarget, GetTickCount64(),
+                                    zoomLevel = zoomAnimation.Retarget( zoomTelescopeTarget, ZoomAnimation::NowMilliseconds(),
                                                                       ZoomAnimation::Duration( zoomLevel, zoomTelescopeTarget, true ) );
                                 else
                                 {
@@ -9607,7 +9617,7 @@ LRESULT APIENTRY MainWndProc(
                                 if( zoomLevel > zoomTelescopeTarget )
                                     zoomLevel = zoomTelescopeTarget;
                                 else
-                                    SetTimer( hWnd, 1, ZOOM_ANIMATION_FRAME_TIME, NULL );
+                                    startZoomAnimationTimer( 1 );
                             }
 
                         } else if( zoomTelescopeTarget > ZOOM_LEVEL_MIN ) {
@@ -9624,7 +9634,7 @@ LRESULT APIENTRY MainWndProc(
                                 zoomTelescopeTarget = zoomTelescopeTarget/2;
                             }
                             if( g_AnimateZoom )
-                                zoomLevel = zoomAnimation.Retarget( zoomTelescopeTarget, GetTickCount64(),
+                                zoomLevel = zoomAnimation.Retarget( zoomTelescopeTarget, ZoomAnimation::NowMilliseconds(),
                                                                   ZoomAnimation::Duration( zoomLevel, zoomTelescopeTarget, true ) );
                             else
                             {
@@ -9640,7 +9650,7 @@ LRESULT APIENTRY MainWndProc(
                             }
                             else
                             {
-                                SetTimer( hWnd, 1, ZOOM_ANIMATION_FRAME_TIME, NULL );
+                                startZoomAnimationTimer( 1 );
                             }
                         }
                     }
@@ -12058,6 +12068,15 @@ LRESULT APIENTRY MainWndProc(
         }
         break;
 
+    case WM_USER_ZOOM_ANIMATION_FRAME:
+        // Ignore steps queued before the animation finished or switched timers, so a stale
+        // step can never repeat the zoom-off teardown in doTelescopingZoomTimer.
+        if( g_Zoomed && zoomAnimation.IsActive() && wParam == zoomAnimationTimer ) {
+
+            doTelescopingZoomTimer();
+        }
+        break;
+
     case WM_TIMER:
         switch( wParam ) {
         case RECORDING_NOTIFICATION_TIMER:
@@ -12179,6 +12198,13 @@ LRESULT APIENTRY MainWndProc(
                 GetClientRect( hWnd, &client );
                 g_GdiSurfaceStale = ps.rcPaint.left > client.left || ps.rcPaint.top > client.top ||
                                     ps.rcPaint.right < client.right || ps.rcPaint.bottom < client.bottom;
+            }
+
+            // The present blocks until the previous frame reaches the screen, so queueing the
+            // next animation step here paces the animation at the display refresh rate.
+            if( zoomAnimation.IsActive() && zoomAnimationTimer != 0 ) {
+
+                PostMessage( hWnd, WM_USER_ZOOM_ANIMATION_FRAME, zoomAnimationTimer, 0 );
             }
 
         } else if( ( ( g_RecordCropping == FALSE ) || ( zoomLevel == 1 ) ) && g_Zoomed ) {
@@ -12540,7 +12566,7 @@ LRESULT CALLBACK LiveZoomWndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM 
                 if( dwmEnabled ) {
 
                     zoomLevel = static_cast<float>(1);
-                    zoomAnimation.Start( zoomLevel, zoomTelescopeTarget, GetTickCount64(),
+                    zoomAnimation.Start( zoomLevel, zoomTelescopeTarget, ZoomAnimation::NowMilliseconds(),
                                          ZoomAnimation::Duration( zoomLevel, zoomTelescopeTarget, true ) );
 
                 } else {
@@ -12645,7 +12671,7 @@ LRESULT CALLBACK LiveZoomWndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM 
                     if( pMagSetLensUseBitmapSmoothing )
                         pMagSetLensUseBitmapSmoothing( g_hWndLiveZoomMag, TRUE );
                 }
-                zoomLevel = zoomAnimation.Sample( GetTickCount64() );
+                zoomLevel = zoomAnimation.Sample( ZoomAnimation::NowMilliseconds() );
                 if( animationSmoothingForced && !zoomAnimation.IsActive() ) {
 
                     animationSmoothingForced = FALSE;
@@ -12854,7 +12880,7 @@ LRESULT CALLBACK LiveZoomWndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM 
             zoomAnimation.Stop( zoomLevel );
         } else {
 
-            zoomLevel = zoomAnimation.Retarget( zoomTelescopeTarget, GetTickCount64(),
+            zoomLevel = zoomAnimation.Retarget( zoomTelescopeTarget, ZoomAnimation::NowMilliseconds(),
                                                 ZoomAnimation::Duration( zoomLevel, zoomTelescopeTarget, false ) );
         }
         }
@@ -12871,7 +12897,7 @@ LRESULT CALLBACK LiveZoomWndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM 
                 zoomAnimation.Stop( zoomLevel );
             } else {
 
-                zoomLevel = zoomAnimation.Retarget( zoomTelescopeTarget, GetTickCount64(),
+                zoomLevel = zoomAnimation.Retarget( zoomTelescopeTarget, ZoomAnimation::NowMilliseconds(),
                                                     ZoomAnimation::Duration( zoomLevel, zoomTelescopeTarget, false ) );
             }
             break;
@@ -12941,7 +12967,7 @@ LRESULT CALLBACK LiveZoomWndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM 
 
                 zoomTelescopeTarget = static_cast<float>(wParam);
                 zoomLevel = 1.0;
-                zoomAnimation.Start( zoomLevel, zoomTelescopeTarget, GetTickCount64(),
+                zoomAnimation.Start( zoomLevel, zoomTelescopeTarget, ZoomAnimation::NowMilliseconds(),
                                      ZoomAnimation::Duration( zoomLevel, zoomTelescopeTarget, false ) );
 
                 break;

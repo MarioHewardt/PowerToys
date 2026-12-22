@@ -8,6 +8,10 @@ public:
     static std::uint64_t OriginalDuration(float currentZoom, float targetZoom, bool firstStepWasImmediate, std::uint64_t stepTimeMilliseconds = 20);
     static std::uint64_t Duration(float currentZoom, float targetZoom, bool firstStepWasImmediate);
 
+    // Monotonic animation clock with millisecond resolution. GetTickCount64
+    // advances in ~15.6 ms steps, which makes per-frame zoom steps uneven.
+    static std::uint64_t NowMilliseconds();
+
     void Start(float currentZoom, float targetZoom, std::uint64_t startTimeMilliseconds, std::uint64_t durationMilliseconds);
     float Retarget(float targetZoom, std::uint64_t startTimeMilliseconds, std::uint64_t durationMilliseconds);
     float Sample(std::uint64_t timeMilliseconds);

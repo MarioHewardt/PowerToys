@@ -1,7 +1,15 @@
 #include "ZoomAnimation.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+
+std::uint64_t ZoomAnimation::NowMilliseconds()
+{
+    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                          std::chrono::steady_clock::now().time_since_epoch())
+                                          .count());
+}
 
 std::uint64_t ZoomAnimation::OriginalDuration(float currentZoom, float targetZoom, bool firstStepWasImmediate, std::uint64_t stepTimeMilliseconds)
 {
