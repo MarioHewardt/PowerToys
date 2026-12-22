@@ -34,6 +34,7 @@ public:
     // Binds a top-down 32bpp DIB section as the source surface. The pixels
     // must stay valid until ReleaseSource is called.
     void SetSource(const void* bits, int width, int height, int stride);
+    void SetOverlaySource(const void* bits, int width, int height, int stride, const RECT* dirty);
 
     // Unbinds the source, detaches the window content and frees the
     // per-session GPU surfaces. The device is retained for the next session.
@@ -75,6 +76,7 @@ private:
     Microsoft::WRL::ComPtr<IDXGISwapChain1> m_swapChain;
     Microsoft::WRL::ComPtr<ID2D1Bitmap1> m_targetBitmap;
     Microsoft::WRL::ComPtr<ID2D1Bitmap1> m_sourceBitmap;
+    Microsoft::WRL::ComPtr<ID2D1Bitmap1> m_overlayBitmap;
 
     HWND m_hwnd = nullptr;
     UINT m_swapChainWidth = 0;
@@ -85,6 +87,12 @@ private:
     int m_height = 0;
     int m_stride = 0;
     bool m_fullUploadPending = false;
+    const BYTE* m_overlayBits = nullptr;
+    int m_overlayWidth = 0;
+    int m_overlayHeight = 0;
+    int m_overlayStride = 0;
+    RECT m_overlayDirtyRect{};
+    bool m_overlayUploadPending = false;
     bool m_showing = false;
 
     // Stop retrying after repeated failures (e.g. no usable GPU) so every

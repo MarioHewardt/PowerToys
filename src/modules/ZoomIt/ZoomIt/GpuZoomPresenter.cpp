@@ -72,6 +72,43 @@ void GpuZoomPresenter::SetSource(const void* bits, int width, int height, int st
     m_consecutiveFailures = 0;
 }
 
+void GpuZoomPresenter::SetOverlaySource(const void* bits, int width, int height, int stride, const RECT* dirty)
+{
+    m_overlayBits = static_cast<const BYTE*>(bits);
+    m_overlayWidth = width;
+    m_overlayHeight = height;
+    m_overlayStride = stride;
+    if (!m_overlayBits || width <= 0 || height <= 0 || stride < width * 4)
+    {
+        m_overlayBitmap.Reset();
+        m_overlayUploadPending = false;
+        return;
+    }
+
+    RECT update = dirty ? *dirty : RECT{ 0, 0, width, height };
+    update.left = std::clamp<LONG>(update.left, 0, width);
+    update.top = std::clamp<LONG>(update.top, 0, height);
+    update.right = std::clamp<LONG>(update.right, 0, width);
+    update.bottom = std::clamp<LONG>(update.bottom, 0, height);
+    if (update.right <= update.left || update.bottom <= update.top)
+    {
+        return;
+    }
+
+    if (m_overlayUploadPending)
+    {
+        m_overlayDirtyRect.left = (std::min)(m_overlayDirtyRect.left, update.left);
+        m_overlayDirtyRect.top = (std::min)(m_overlayDirtyRect.top, update.top);
+        m_overlayDirtyRect.right = (std::max)(m_overlayDirtyRect.right, update.right);
+        m_overlayDirtyRect.bottom = (std::max)(m_overlayDirtyRect.bottom, update.bottom);
+    }
+    else
+    {
+        m_overlayDirtyRect = update;
+        m_overlayUploadPending = true;
+    }
+}
+
 void GpuZoomPresenter::ReleaseSource()
 {
     Hide();
@@ -80,6 +117,7 @@ void GpuZoomPresenter::ReleaseSource()
         m_d2dContext->SetTarget(nullptr);
     }
     m_targetBitmap.Reset();
+    m_overlayBitmap.Reset();
     m_swapChain.Reset();
     m_sourceBitmap.Reset();
     m_swapChainWidth = 0;
@@ -89,6 +127,11 @@ void GpuZoomPresenter::ReleaseSource()
     m_height = 0;
     m_stride = 0;
     m_fullUploadPending = false;
+    m_overlayBits = nullptr;
+    m_overlayWidth = 0;
+    m_overlayHeight = 0;
+    m_overlayStride = 0;
+    m_overlayUploadPending = false;
 }
 
 void GpuZoomPresenter::Hide()
@@ -119,6 +162,48 @@ bool GpuZoomPresenter::Present(HWND hwnd, UINT targetWidth, UINT targetHeight, c
         return false;
     }
 
+    if (m_overlayBits)
+    {
+        if (m_overlayWidth != clientWidth || m_overlayHeight != clientHeight)
+        {
+            HandleFailure(E_INVALIDARG);
+            return false;
+        }
+        if (!m_overlayBitmap)
+        {
+            const auto properties = D2D1::BitmapProperties1(
+                D2D1_BITMAP_OPTIONS_NONE,
+                D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+            const HRESULT hr = m_d2dContext->CreateBitmap(D2D1::SizeU(clientWidth, clientHeight), nullptr, 0,
+                                                           properties, &m_overlayBitmap);
+            if (FAILED(hr))
+            {
+                HandleFailure(hr);
+                return false;
+            }
+            m_overlayUploadPending = true;
+            m_overlayDirtyRect = RECT{ 0, 0, static_cast<LONG>(clientWidth), static_cast<LONG>(clientHeight) };
+        }
+        if (m_overlayUploadPending)
+        {
+            const D2D1_RECT_U dirtyRect{
+                static_cast<UINT32>(m_overlayDirtyRect.left),
+                static_cast<UINT32>(m_overlayDirtyRect.top),
+                static_cast<UINT32>(m_overlayDirtyRect.right),
+                static_cast<UINT32>(m_overlayDirtyRect.bottom)
+            };
+            const BYTE* dirtyBits = m_overlayBits + m_overlayDirtyRect.top * m_overlayStride + m_overlayDirtyRect.left * 4;
+            const HRESULT hr = m_overlayBitmap->CopyFromMemory(&dirtyRect, dirtyBits,
+                                                                static_cast<UINT32>(m_overlayStride));
+            if (FAILED(hr))
+            {
+                HandleFailure(hr);
+                return false;
+            }
+            m_overlayUploadPending = false;
+        }
+    }
+
     const D2D1_RECT_F clampedSource = D2D1::RectF(
         std::clamp(source.left, 0.0f, static_cast<float>(m_width)),
         std::clamp(source.top, 0.0f, static_cast<float>(m_height)),
@@ -138,6 +223,13 @@ bool GpuZoomPresenter::Present(HWND hwnd, UINT targetWidth, UINT targetHeight, c
                              1.0f,
                              ToInterpolationMode(filter),
                              &clampedSource);
+    if (m_overlayBitmap)
+    {
+        m_d2dContext->DrawBitmap(m_overlayBitmap.Get(),
+                                 D2D1::RectF(0.0f, 0.0f, static_cast<float>(clientWidth), static_cast<float>(clientHeight)),
+                                 1.0f,
+                                 D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
+    }
     HRESULT hr = m_d2dContext->EndDraw();
     if (SUCCEEDED(hr))
     {
@@ -250,6 +342,7 @@ bool GpuZoomPresenter::EnsureSwapChain(UINT width, UINT height)
     {
         m_d2dContext->SetTarget(nullptr);
         m_targetBitmap.Reset();
+        m_overlayBitmap.Reset();
         if (FAILED(m_swapChain->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, 0)))
         {
             return false;
@@ -380,6 +473,7 @@ void GpuZoomPresenter::ReleaseDevice()
         m_d2dContext->SetTarget(nullptr);
     }
     m_targetBitmap.Reset();
+    m_overlayBitmap.Reset();
     m_sourceBitmap.Reset();
     m_swapChain.Reset();
     m_dcompVisual.Reset();
@@ -394,4 +488,9 @@ void GpuZoomPresenter::ReleaseDevice()
     m_swapChainWidth = 0;
     m_swapChainHeight = 0;
     m_fullUploadPending = m_bits != nullptr;
+    m_overlayUploadPending = m_overlayBits != nullptr;
+    if (m_overlayUploadPending)
+    {
+        m_overlayDirtyRect = RECT{ 0, 0, m_overlayWidth, m_overlayHeight };
+    }
 }

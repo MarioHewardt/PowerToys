@@ -28,6 +28,7 @@
 #include "DictationSession.h"
 #include "DictationBadge.h"
 #include <wtsapi32.h>
+#include <dwrite.h>
 #include <tlhelp32.h>
 #include <vector>
 
@@ -208,6 +209,33 @@ static DictationSession& GetDictationSession()
 BOOLEAN	g_ZoomOnLiveZoom = FALSE;
 static RECT g_LiveZoomSourceRect;
 static float g_LiveZoomLevel;
+static HDC g_hdcStaticZoomOverlay;
+static HBITMAP g_hbmpStaticZoomOverlay;
+static BYTE* g_staticZoomOverlayBits;
+static int g_staticZoomOverlayWidth;
+static int g_staticZoomOverlayHeight;
+static bool g_staticZoomOverlayActive;
+constexpr DWORD STATIC_ZOOM_INK_TEXT = MAXDWORD;
+struct StaticZoomInk
+{
+    DWORD shape;
+    RECT bounds;
+    DWORD color;
+    DWORD penWidth;
+    std::wstring text;
+    LOGFONTW font{};
+    bool rightAlign = false;
+};
+static std::vector<StaticZoomInk> g_staticZoomInk;
+static StaticZoomInk g_staticZoomTypingCursor;
+static bool g_staticZoomTypingCursorVisible;
+static std::vector<size_t> g_staticZoomOverlayUndo;
+static bool g_staticZoomShapePreview;
+static D2D1_RECT_F g_staticZoomOverlaySource{};
+static bool g_staticZoomOverlayNeedsRedraw;
+static RECT g_staticZoomCursorBounds{};
+static std::vector<BYTE> g_staticZoomCursorBackground;
+static GpuZoomPresenter g_GpuZoomPresenter;
 DWORD	g_PenWidth = PEN_WIDTH;
 float   g_BlurRadius = NORMAL_BLUR_RADIUS;
 HWND	hWndOptions = NULL;
@@ -6095,9 +6123,12 @@ void BlankScreenArea( HDC hDc, PRECT Rc, int BlankMode )
 // ClearTypingCursor
 //
 //----------------------------------------------------------------------------
+void SetStaticZoomTypingCursor(HDC hdc, const RECT* bounds);
+
 void ClearTypingCursor( HDC hdcScreenCompat, HDC hdcScreenCursorCompat, RECT rc,
                             int BlankMode )
 {
+    SetStaticZoomTypingCursor( hdcScreenCompat, nullptr );
     if( false ) { // BlankMode ) {
 
         BlankScreenArea( hdcScreenCompat, &rc, BlankMode );
@@ -6145,6 +6176,7 @@ void DrawTypingCursor( HWND hWnd, POINT *textPt, HDC hdcScreenCompat,
 		hdcScreenCompat, rc->left, rc->top, SRCCOPY|CAPTUREBLT );
 
 	DrawText( hdcScreenCompat, static_cast<PTCHAR>(&vKey), 1, rc, DT_LEFT );
+	SetStaticZoomTypingCursor( hdcScreenCompat, rc );
 	InvalidateRect( hWnd, NULL, TRUE );
 }
 
@@ -6366,6 +6398,592 @@ VOID DrawShape( DWORD Shape, HDC hDc, RECT *Rect, bool UseGdiPlus = false )
     if( pBrush ) delete pBrush;
 }
 
+bool CreateStaticZoomOverlay(HDC referenceDc, int width, int height)
+{
+    if (width <= 0 || height <= 0)
+        return false;
+
+    BITMAPINFO bitmapInfo{};
+    bitmapInfo.bmiHeader.biSize = sizeof(bitmapInfo.bmiHeader);
+    bitmapInfo.bmiHeader.biWidth = width;
+    bitmapInfo.bmiHeader.biHeight = -height;
+    bitmapInfo.bmiHeader.biPlanes = 1;
+    bitmapInfo.bmiHeader.biBitCount = 32;
+    bitmapInfo.bmiHeader.biCompression = BI_RGB;
+    HBITMAP bitmap = CreateDIBSection(referenceDc, &bitmapInfo, DIB_RGB_COLORS,
+                                      reinterpret_cast<void**>(&g_staticZoomOverlayBits), nullptr, 0);
+    HDC dc = CreateCompatibleDC(referenceDc);
+    if (!bitmap || !dc)
+    {
+        if (bitmap)
+            DeleteObject(bitmap);
+        if (dc)
+            DeleteDC(dc);
+        g_staticZoomOverlayBits = nullptr;
+        return false;
+    }
+
+    SelectObject(dc, bitmap);
+    ZeroMemory(g_staticZoomOverlayBits, static_cast<size_t>(width) * height * 4);
+    g_hbmpStaticZoomOverlay = bitmap;
+    g_hdcStaticZoomOverlay = dc;
+    g_staticZoomOverlayWidth = width;
+    g_staticZoomOverlayHeight = height;
+    g_staticZoomOverlayNeedsRedraw = true;
+    g_staticZoomOverlayActive = true;
+    return true;
+}
+
+void DestroyStaticZoomOverlay()
+{
+    g_staticZoomOverlayActive = false;
+    g_staticZoomInk.clear();
+    g_staticZoomOverlayUndo.clear();
+    g_staticZoomShapePreview = false;
+    g_staticZoomCursorBounds = {};
+    g_staticZoomCursorBackground.clear();
+    g_staticZoomTypingCursorVisible = false;
+    if (g_hdcStaticZoomOverlay)
+        DeleteDC(g_hdcStaticZoomOverlay);
+    if (g_hbmpStaticZoomOverlay)
+        DeleteObject(g_hbmpStaticZoomOverlay);
+    g_hdcStaticZoomOverlay = nullptr;
+    g_hbmpStaticZoomOverlay = nullptr;
+    g_staticZoomOverlayBits = nullptr;
+    g_staticZoomOverlayWidth = 0;
+    g_staticZoomOverlayHeight = 0;
+}
+
+void DisableStaticZoomOverlay(const void* sourceBits, int width, int height)
+{
+    if (!g_staticZoomOverlayActive)
+        return;
+    g_GpuZoomPresenter.SetOverlaySource(nullptr, 0, 0, 0, nullptr);
+    DestroyStaticZoomOverlay();
+    g_GpuZoomPresenter.SetSource(sourceBits, width, height, width * 4);
+}
+
+void PushStaticZoomOverlayUndo()
+{
+    if (!g_staticZoomOverlayActive)
+        return;
+    if (g_staticZoomOverlayUndo.size() == MAX_UNDO_HISTORY)
+        g_staticZoomOverlayUndo.erase(g_staticZoomOverlayUndo.begin());
+    g_staticZoomOverlayUndo.push_back(g_staticZoomInk.size());
+}
+
+void RedrawStaticZoomOverlay()
+{
+    g_staticZoomOverlayNeedsRedraw = true;
+    InvalidateRect(g_hWndMain, nullptr, FALSE);
+}
+
+void PopStaticZoomOverlayUndo()
+{
+    if (!g_staticZoomOverlayActive || g_staticZoomOverlayUndo.empty())
+        return;
+    g_staticZoomInk.resize(g_staticZoomOverlayUndo.back());
+    g_staticZoomOverlayUndo.pop_back();
+    g_staticZoomShapePreview = false;
+    RedrawStaticZoomOverlay();
+}
+
+void ClearStaticZoomOverlay()
+{
+    if (!g_staticZoomOverlayActive)
+        return;
+    g_staticZoomInk.clear();
+    g_staticZoomOverlayUndo.clear();
+    g_staticZoomShapePreview = false;
+    RedrawStaticZoomOverlay();
+}
+
+D2D1_RECT_F GetZoomSource(float zoomLevel, POINT cursorPos, int width, int height, bool fractional)
+{
+    if (fractional)
+    {
+        float x, y;
+        GetAnimatedZoomSourceCoordinates(zoomLevel, &cursorPos, width, height, &x, &y);
+        return D2D1::RectF(x, y, x + width / zoomLevel, y + height / zoomLevel);
+    }
+    int x, y;
+    GetZoomedTopLeftCoordinates(zoomLevel, &cursorPos, &x, width, &y, height);
+    return D2D1::RectF(static_cast<float>(x), static_cast<float>(y),
+                        static_cast<float>(x + static_cast<int>(width / zoomLevel)),
+                        static_cast<float>(y + static_cast<int>(height / zoomLevel)));
+}
+
+void DrawStaticZoomInk(Gdiplus::Graphics& graphics, const StaticZoomInk& ink)
+{
+    const auto& bounds = ink.bounds;
+    Gdiplus::Pen pen(ColorFromColorRef(ink.color), static_cast<Gdiplus::REAL>(ink.penWidth));
+    pen.SetLineCap(Gdiplus::LineCapRound, Gdiplus::LineCapRound, Gdiplus::DashCapRound);
+    const Gdiplus::RectF rect(static_cast<Gdiplus::REAL>(bounds.left - 1),
+                              static_cast<Gdiplus::REAL>(bounds.top - 1),
+                              static_cast<Gdiplus::REAL>(bounds.right - bounds.left),
+                              static_cast<Gdiplus::REAL>(bounds.bottom - bounds.top));
+    switch (ink.shape)
+    {
+    case STATIC_ZOOM_INK_TEXT:
+        if (!ink.text.empty())
+        {
+            Gdiplus::Font font(g_hdcStaticZoomOverlay, &ink.font);
+            Gdiplus::SolidBrush brush(ColorFromColorRef(ink.color));
+            Gdiplus::StringFormat format(Gdiplus::StringFormat::GenericTypographic());
+            format.SetFormatFlags(format.GetFormatFlags() | Gdiplus::StringFormatFlagsNoClip |
+                                  Gdiplus::StringFormatFlagsNoWrap |
+                                  Gdiplus::StringFormatFlagsMeasureTrailingSpaces);
+            format.SetAlignment(ink.rightAlign ? Gdiplus::StringAlignmentFar : Gdiplus::StringAlignmentNear);
+            const Gdiplus::RectF layout(static_cast<Gdiplus::REAL>(bounds.left),
+                                        static_cast<Gdiplus::REAL>(bounds.top),
+                                        static_cast<Gdiplus::REAL>(bounds.right - bounds.left),
+                                        static_cast<Gdiplus::REAL>(bounds.bottom - bounds.top));
+            graphics.DrawString(ink.text.c_str(), static_cast<INT>(ink.text.size()), &font, layout,
+                                &format, &brush);
+        }
+        break;
+    case 0:
+        if (bounds.left == bounds.right && bounds.top == bounds.bottom)
+        {
+            const float diameter = static_cast<float>(ink.penWidth);
+            Gdiplus::SolidBrush brush(ColorFromColorRef(ink.color));
+            graphics.FillEllipse(&brush, bounds.left - diameter / 2, bounds.top - diameter / 2,
+                                  diameter, diameter);
+        }
+        else
+        {
+            graphics.DrawLine(&pen, static_cast<INT>(bounds.left), static_cast<INT>(bounds.top),
+                              static_cast<INT>(bounds.right), static_cast<INT>(bounds.bottom));
+        }
+        break;
+    case DRAW_RECTANGLE:
+        graphics.DrawRectangle(&pen, rect);
+        break;
+    case DRAW_ELLIPSE:
+        graphics.DrawEllipse(&pen, rect);
+        break;
+    case DRAW_LINE:
+        graphics.DrawLine(&pen, static_cast<INT>(bounds.left - 1), static_cast<INT>(bounds.top - 1),
+                          static_cast<INT>(bounds.right), static_cast<INT>(bounds.bottom));
+        break;
+    case DRAW_ARROW:
+    {
+        const double x1 = bounds.right + 1;
+        const double y1 = bounds.bottom + 1;
+        const double x2 = bounds.left;
+        const double y2 = bounds.top;
+        double dx = x2 - x1;
+        double dy = y2 - y1;
+        const double bodyLength = std::hypot(dx, dy);
+        if (bodyLength != 0.0)
+        {
+            dx /= bodyLength;
+            dy /= bodyLength;
+        }
+        const double length = static_cast<double>(ink.penWidth) * 2.5;
+        const double wingWidth = static_cast<double>(ink.penWidth) * 1.5;
+        const double midX = x2 - std::round(length / 2.0 * dx);
+        const double midY = y2 - std::round(length / 2.0 * dy);
+        const double leftX = x2 - std::round(length * dx) - std::round(dy * wingWidth);
+        const double leftY = y2 - std::round(length * dy) + std::round(dx * wingWidth);
+        const double rightX = x2 - std::round(length * dx) + std::round(dy * wingWidth);
+        const double rightY = y2 - std::round(length * dy) - std::round(dx * wingWidth);
+        Gdiplus::GraphicsPath path;
+        path.AddLine(static_cast<INT>(x1), static_cast<INT>(y1), static_cast<INT>(x2), static_cast<INT>(y2));
+        path.AddLine(static_cast<INT>(x2), static_cast<INT>(y2), static_cast<INT>(midX), static_cast<INT>(midY));
+        path.AddLine(static_cast<INT>(midX), static_cast<INT>(midY), static_cast<INT>(leftX), static_cast<INT>(leftY));
+        path.AddLine(static_cast<INT>(leftX), static_cast<INT>(leftY), static_cast<INT>(x2), static_cast<INT>(y2));
+        path.AddLine(static_cast<INT>(x2), static_cast<INT>(y2), static_cast<INT>(rightX), static_cast<INT>(rightY));
+        path.AddLine(static_cast<INT>(rightX), static_cast<INT>(rightY), static_cast<INT>(midX), static_cast<INT>(midY));
+        graphics.DrawPath(&pen, &path);
+        break;
+    }
+    }
+}
+
+void DrawCursor(Gdiplus::Graphics& graphics, POINT pt, float zoomLevel, int width, int height);
+
+void CopyStaticZoomCursorBackground(bool save)
+{
+    const auto& bounds = g_staticZoomCursorBounds;
+    const size_t rowBytes = static_cast<size_t>(bounds.right - bounds.left) * 4;
+    for (LONG y = bounds.top; y < bounds.bottom; ++y)
+    {
+        BYTE* overlay = g_staticZoomOverlayBits +
+            (static_cast<size_t>(y) * g_staticZoomOverlayWidth + bounds.left) * 4;
+        BYTE* background = g_staticZoomCursorBackground.data() + (y - bounds.top) * rowBytes;
+        if (save)
+            CopyMemory(background, overlay, rowBytes);
+        else
+            CopyMemory(overlay, background, rowBytes);
+    }
+}
+
+// Renders overlay text with DirectWrite through a DC render target bound to the overlay DIB. Like the
+// GPU presenter, the DLLs are resolved at runtime; if unavailable, text falls back to GDI+.
+class StaticZoomTextRenderer
+{
+public:
+    bool Draw(const StaticZoomInk* const* inks, size_t count, const RECT& target,
+              const D2D1_RECT_F& source, float sx, float sy)
+    {
+        if (!EnsureTarget())
+            return false;
+        if (FAILED(m_target->BindDC(g_hdcStaticZoomOverlay, &target)))
+            return false;
+        m_target->BeginDraw();
+        m_target->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+        m_target->SetTransform(D2D1::Matrix3x2F(sx, 0.0f, 0.0f, sy, -source.left * sx - target.left,
+                                                -source.top * sy - target.top));
+        bool drewAll = true;
+        for (size_t i = 0; i < count; ++i)
+        {
+            const auto& ink = *inks[i];
+            if (ink.text.empty())
+                continue;
+            IDWriteTextFormat* format = GetFormat(ink.font);
+            if (!format)
+            {
+                drewAll = false;
+                break;
+            }
+            if (!m_brush || m_brushColor != ink.color)
+            {
+                m_brush.Reset();
+                const DWORD c = ink.color;
+                if (FAILED(m_target->CreateSolidColorBrush(
+                        D2D1::ColorF(GetRValue(c) / 255.0f, GetGValue(c) / 255.0f, GetBValue(c) / 255.0f,
+                                     ((c >> 24) & 0xFF) / 255.0f), &m_brush)))
+                    continue;
+                m_brushColor = c;
+            }
+            format->SetTextAlignment(ink.rightAlign ? DWRITE_TEXT_ALIGNMENT_TRAILING : DWRITE_TEXT_ALIGNMENT_LEADING);
+            const auto& b = ink.bounds;
+            m_target->DrawText(ink.text.c_str(), static_cast<UINT32>(ink.text.size()), format,
+                               D2D1::RectF(static_cast<float>(b.left), static_cast<float>(b.top),
+                                           static_cast<float>(b.right), static_cast<float>(b.bottom)),
+                               m_brush.Get(), D2D1_DRAW_TEXT_OPTIONS_NO_SNAP);
+        }
+        const HRESULT hr = m_target->EndDraw();
+        GdiFlush();
+        if (hr == D2DERR_RECREATE_TARGET)
+        {
+            m_brush.Reset();
+            m_target.Reset();
+        }
+        return SUCCEEDED(hr) && drewAll;
+    }
+
+    // Replaces the LOGFONT face with the family GDI actually realized, so substituted faces such as
+    // "MS Shell Dlg" render with the font whose advances positioned the text.
+    void ResolveFace(HDC hdc, LOGFONTW& logFont)
+    {
+        Microsoft::WRL::ComPtr<IDWriteFontFace> face;
+        Microsoft::WRL::ComPtr<IDWriteFontCollection> collection;
+        Microsoft::WRL::ComPtr<IDWriteFont> font;
+        std::wstring familyName;
+        if (EnsureFactories() && SUCCEEDED(m_interop->CreateFontFaceFromHdc(hdc, &face)) &&
+            SUCCEEDED(m_writeFactory->GetSystemFontCollection(&collection)) &&
+            SUCCEEDED(collection->GetFontFromFontFace(face.Get(), &font)) && GetFamilyName(font.Get(), familyName))
+        {
+            wcsncpy_s(logFont.lfFaceName, familyName.c_str(), _TRUNCATE);
+        }
+    }
+
+private:
+    bool EnsureFactories()
+    {
+        if (m_interop)
+            return true;
+        if (m_factoryFailed)
+            return false;
+        m_factoryFailed = true;
+        using D2D1CreateFactoryFn = HRESULT(WINAPI*)(D2D1_FACTORY_TYPE, REFIID, const D2D1_FACTORY_OPTIONS*, void**);
+        using DWriteCreateFactoryFn = HRESULT(WINAPI*)(DWRITE_FACTORY_TYPE, REFIID, IUnknown**);
+        HMODULE d2d = LoadLibraryExW(L"d2d1.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        HMODULE dwrite = LoadLibraryExW(L"dwrite.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        auto createFactory = d2d ? reinterpret_cast<D2D1CreateFactoryFn>(GetProcAddress(d2d, "D2D1CreateFactory")) : nullptr;
+        auto createWrite = dwrite ? reinterpret_cast<DWriteCreateFactoryFn>(GetProcAddress(dwrite, "DWriteCreateFactory")) : nullptr;
+        if (!createFactory || !createWrite ||
+            FAILED(createFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory), nullptr, &m_factory)) ||
+            FAILED(createWrite(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+                               reinterpret_cast<IUnknown**>(m_writeFactory.ReleaseAndGetAddressOf()))) ||
+            FAILED(m_writeFactory->GetGdiInterop(&m_interop)))
+        {
+            m_interop.Reset();
+            return false;
+        }
+        m_factoryFailed = false;
+        return true;
+    }
+
+    bool EnsureTarget()
+    {
+        if (m_target)
+            return true;
+        if (m_targetFailed || !EnsureFactories())
+            return false;
+        const auto properties = D2D1::RenderTargetProperties(
+            D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96.0f, 96.0f);
+        m_targetFailed = FAILED(m_factory->CreateDCRenderTarget(&properties, &m_target));
+        return !m_targetFailed;
+    }
+
+    static bool GetFamilyName(IDWriteFont* font, std::wstring& familyName)
+    {
+        Microsoft::WRL::ComPtr<IDWriteFontFamily> family;
+        Microsoft::WRL::ComPtr<IDWriteLocalizedStrings> names;
+        if (FAILED(font->GetFontFamily(&family)) || FAILED(family->GetFamilyNames(&names)))
+            return false;
+        UINT32 index = 0;
+        BOOL exists = FALSE;
+        names->FindLocaleName(L"en-us", &index, &exists);
+        if (!exists)
+            index = 0;
+        UINT32 length = 0;
+        if (FAILED(names->GetStringLength(index, &length)))
+            return false;
+        familyName.assign(length + 1, L'\0');
+        if (FAILED(names->GetString(index, familyName.data(), length + 1)))
+            return false;
+        familyName.resize(length);
+        return true;
+    }
+
+    IDWriteTextFormat* GetFormat(const LOGFONTW& logFont)
+    {
+        if (m_format && memcmp(&logFont, &m_formatFont, sizeof(logFont)) == 0)
+            return m_format.Get();
+        m_format.Reset();
+        Microsoft::WRL::ComPtr<IDWriteFont> font;
+        LOGFONTW fallback = logFont;
+        wcscpy_s(fallback.lfFaceName, L"Segoe UI");
+        std::wstring familyName;
+        if ((FAILED(m_interop->CreateFontFromLOGFONT(&logFont, &font)) &&
+             FAILED(m_interop->CreateFontFromLOGFONT(&fallback, &font))) || !GetFamilyName(font.Get(), familyName))
+            return nullptr;
+
+        // GDI positions text by its cell (ascent + descent); match it so overlay text lands where the raster
+        // copy does, and convert a positive (cell) lfHeight to an em size.
+        DWRITE_FONT_METRICS metrics;
+        font->GetMetrics(&metrics);
+        const float cellUnits = static_cast<float>(metrics.ascent + metrics.descent);
+        const float emSize = logFont.lfHeight < 0 ? static_cast<float>(-logFont.lfHeight) :
+            logFont.lfHeight * metrics.designUnitsPerEm / cellUnits;
+        if (emSize <= 0 || FAILED(m_writeFactory->CreateTextFormat(familyName.c_str(), nullptr, font->GetWeight(),
+                                                                   font->GetStyle(), font->GetStretch(), emSize,
+                                                                   L"", &m_format)))
+            return nullptr;
+        const float unitsToPixels = emSize / metrics.designUnitsPerEm;
+        m_format->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        m_format->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, cellUnits * unitsToPixels,
+                                 metrics.ascent * unitsToPixels);
+        m_formatFont = logFont;
+        return m_format.Get();
+    }
+
+    Microsoft::WRL::ComPtr<ID2D1Factory> m_factory;
+    Microsoft::WRL::ComPtr<IDWriteFactory> m_writeFactory;
+    Microsoft::WRL::ComPtr<IDWriteGdiInterop> m_interop;
+    Microsoft::WRL::ComPtr<ID2D1DCRenderTarget> m_target;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> m_brush;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> m_format;
+    LOGFONTW m_formatFont{};
+    DWORD m_brushColor = 0;
+    bool m_factoryFailed = false;
+    bool m_targetFailed = false;
+};
+
+static StaticZoomTextRenderer g_staticZoomTextRenderer;
+
+RECT GetStaticZoomInkOverlayBounds(const StaticZoomInk& ink, const D2D1_RECT_F& source, float sx, float sy)
+{
+    const auto& b = ink.bounds;
+    // Text margins allow for glyph overhang and layout differences from the GDI-measured cell.
+    const float margin = ink.shape == STATIC_ZOOM_INK_TEXT ? (b.bottom - b.top) / 2.0f + 2.0f :
+        (ink.shape ? 4.0f : 0.5f) * ink.penWidth + 2.0f;
+    return {
+        static_cast<LONG>(std::floor((min(b.left, b.right) - source.left - margin) * sx)),
+        static_cast<LONG>(std::floor((min(b.top, b.bottom) - source.top - margin) * sy)),
+        static_cast<LONG>(std::ceil((max(b.left, b.right) - source.left + margin) * sx)),
+        static_cast<LONG>(std::ceil((max(b.top, b.bottom) - source.top + margin) * sy))
+    };
+}
+
+void PrepareStaticZoomOverlay(const D2D1_RECT_F& source, const POINT* cursor,
+                              float zoomLevel)
+{
+    if (!g_staticZoomOverlayActive || source.right <= source.left || source.bottom <= source.top)
+        return;
+
+    // Keep source-space geometry so viewport changes rerasterize ink, rather than magnifying its pixels.
+    static size_t paintedCount;
+    const auto& previous = g_staticZoomOverlaySource;
+    const bool redraw = g_staticZoomOverlayNeedsRedraw || previous.left != source.left ||
+        previous.top != source.top || previous.right != source.right || previous.bottom != source.bottom;
+    RECT dirty{};
+    if (redraw)
+    {
+        GdiFlush();
+        ZeroMemory(g_staticZoomOverlayBits, static_cast<size_t>(g_staticZoomOverlayWidth) *
+                                            g_staticZoomOverlayHeight * 4);
+        paintedCount = 0;
+        g_staticZoomOverlaySource = source;
+        g_staticZoomOverlayNeedsRedraw = false;
+    }
+    else if (!IsRectEmpty(&g_staticZoomCursorBounds))
+    {
+        GdiFlush();
+        CopyStaticZoomCursorBackground(false);
+        dirty = g_staticZoomCursorBounds;
+    }
+    g_staticZoomCursorBounds = {};
+
+    const float sx = g_staticZoomOverlayWidth / (source.right - source.left);
+    const float sy = g_staticZoomOverlayHeight / (source.bottom - source.top);
+    const Gdiplus::Matrix transform(sx, 0.0f, 0.0f, sy, -source.left * sx, -source.top * sy);
+    const RECT overlayBounds{ 0, 0, g_staticZoomOverlayWidth, g_staticZoomOverlayHeight };
+    const auto isText = [](const StaticZoomInk& ink) { return ink.shape == STATIC_ZOOM_INK_TEXT; };
+    // Paint in runs so text goes through DirectWrite while preserving stacking order with strokes.
+    while (paintedCount < g_staticZoomInk.size())
+    {
+        const bool textRun = isText(g_staticZoomInk[paintedCount]);
+        size_t end = paintedCount;
+        RECT runBounds{};
+        std::vector<const StaticZoomInk*> run;
+        for (; end < g_staticZoomInk.size() && isText(g_staticZoomInk[end]) == textRun; ++end)
+        {
+            const RECT bounds = GetStaticZoomInkOverlayBounds(g_staticZoomInk[end], source, sx, sy);
+            UnionRect(&runBounds, &runBounds, &bounds);
+            run.push_back(&g_staticZoomInk[end]);
+        }
+        RECT target;
+        const bool drewText = textRun && IntersectRect(&target, &runBounds, &overlayBounds) &&
+            g_staticZoomTextRenderer.Draw(run.data(), run.size(), target, source, sx, sy);
+        if (!drewText)
+        {
+            Gdiplus::Graphics graphics(g_hdcStaticZoomOverlay);
+            graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+            graphics.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAlias);
+            graphics.SetTransform(&transform);
+            for (const auto* ink : run)
+                DrawStaticZoomInk(graphics, *ink);
+            graphics.Flush(Gdiplus::FlushIntentionSync);
+        }
+        UnionRect(&dirty, &dirty, &runBounds);
+        paintedCount = end;
+    }
+    const StaticZoomInk* typingCursor = g_staticZoomTypingCursorVisible ? &g_staticZoomTypingCursor : nullptr;
+    if (cursor || typingCursor)
+    {
+        // Save the ink under the cursor so the next paint can move it without rerasterizing existing strokes.
+        RECT sourceBounds;
+        float margin;
+        if (cursor)
+        {
+            sourceBounds = { cursor->x, cursor->y, cursor->x, cursor->y };
+            margin = CURSOR_ARM_LENGTH + g_PenWidth / 2.0f + 3.0f;
+        }
+        else
+        {
+            sourceBounds = typingCursor->bounds;
+            margin = (sourceBounds.bottom - sourceBounds.top) / 2.0f + 2.0f;
+        }
+        const RECT bounds{
+            static_cast<LONG>(std::floor((sourceBounds.left - source.left - margin) * sx)),
+            static_cast<LONG>(std::floor((sourceBounds.top - source.top - margin) * sy)),
+            static_cast<LONG>(std::ceil((sourceBounds.right - source.left + margin) * sx)),
+            static_cast<LONG>(std::ceil((sourceBounds.bottom - source.top + margin) * sy))
+        };
+        if (IntersectRect(&g_staticZoomCursorBounds, &bounds, &overlayBounds))
+        {
+            const auto& clipped = g_staticZoomCursorBounds;
+            g_staticZoomCursorBackground.resize(static_cast<size_t>(clipped.right - clipped.left) *
+                                                (clipped.bottom - clipped.top) * 4);
+            GdiFlush();
+            CopyStaticZoomCursorBackground(true);
+            if (cursor || !g_staticZoomTextRenderer.Draw(&typingCursor, 1, clipped, source, sx, sy))
+            {
+                Gdiplus::Graphics graphics(g_hdcStaticZoomOverlay);
+                graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+                graphics.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAlias);
+                graphics.SetTransform(&transform);
+                if (cursor)
+                    DrawCursor(graphics, *cursor, zoomLevel, g_staticZoomOverlayWidth, g_staticZoomOverlayHeight);
+                else
+                    DrawStaticZoomInk(graphics, *typingCursor);
+                graphics.Flush(Gdiplus::FlushIntentionSync);
+            }
+            UnionRect(&dirty, &dirty, &clipped);
+        }
+    }
+    if (redraw || !IsRectEmpty(&dirty))
+    {
+        g_GpuZoomPresenter.SetOverlaySource(g_staticZoomOverlayBits, g_staticZoomOverlayWidth,
+                                            g_staticZoomOverlayHeight, g_staticZoomOverlayWidth * 4,
+                                            redraw ? nullptr : &dirty);
+    }
+}
+
+void AddStaticZoomLine(POINT start, POINT end)
+{
+    if (g_staticZoomOverlayActive)
+        g_staticZoomInk.push_back({ 0, { start.x, start.y, end.x, end.y }, g_PenColor, g_PenWidth });
+}
+
+void SetStaticZoomShape(DWORD shape, const RECT& bounds, bool preview)
+{
+    if (!g_staticZoomOverlayActive)
+        return;
+    if (g_staticZoomShapePreview)
+    {
+        g_staticZoomInk.pop_back();
+        RedrawStaticZoomOverlay();
+    }
+    g_staticZoomShapePreview = false;
+    if (bounds.left != bounds.right || bounds.top != bounds.bottom)
+    {
+        g_staticZoomInk.push_back({ shape, bounds, g_PenColor, g_PenWidth });
+        g_staticZoomShapePreview = preview;
+    }
+}
+
+StaticZoomInk MakeStaticZoomText(HDC hdc, const wchar_t* text, int length, const RECT& bounds, bool rightAlign)
+{
+    StaticZoomInk ink{ STATIC_ZOOM_INK_TEXT, bounds, 0xFF000000 | (GetTextColor(hdc) & 0xFFFFFF), 0,
+                       std::wstring(text, length) };
+    GetObjectW(GetCurrentObject(hdc, OBJ_FONT), sizeof(ink.font), &ink.font);
+    g_staticZoomTextRenderer.ResolveFace(hdc, ink.font);
+    ink.rightAlign = rightAlign;
+    return ink;
+}
+
+void AddStaticZoomText(HDC hdc, const wchar_t* text, int length, const RECT& bounds, bool rightAlign)
+{
+    if (g_staticZoomOverlayActive)
+        g_staticZoomInk.push_back(MakeStaticZoomText(hdc, text, length, bounds, rightAlign));
+}
+
+void PopStaticZoomText()
+{
+    if (g_staticZoomOverlayActive && !g_staticZoomInk.empty() &&
+        g_staticZoomInk.back().shape == STATIC_ZOOM_INK_TEXT)
+    {
+        g_staticZoomInk.pop_back();
+        RedrawStaticZoomOverlay();
+    }
+}
+
+void SetStaticZoomTypingCursor(HDC hdc, const RECT* bounds)
+{
+    if (!g_staticZoomOverlayActive)
+        return;
+    g_staticZoomTypingCursorVisible = bounds != nullptr;
+    if (bounds)
+        g_staticZoomTypingCursor = MakeStaticZoomText(hdc, L"|", 1, *bounds, false);
+}
+
 //----------------------------------------------------------------------------
 //
 // SendPenMessage
@@ -6476,7 +7094,11 @@ void InvalidateCursorMoveArea( HWND hWnd, float zoomLevel, int width, int height
     RECT	rc;
     int		invWidth = g_PenWidth + CURSOR_SAVE_MARGIN;
 
-    if( DrawHighlightedCursor( zoomLevel, width, height ) ) {
+    if( g_staticZoomOverlayActive ) {
+
+        invWidth = max( invWidth, static_cast<int>(CURSOR_ARM_LENGTH + (g_PenWidth + 1) / 2 + 4) );
+
+    } else if( DrawHighlightedCursor( zoomLevel, width, height ) ) {
 
         invWidth = g_PenWidth * 3 + 1;
     }
@@ -6525,18 +7147,13 @@ void RestoreCursorArea( HDC hDcTarget, HDC hDcSource, POINT pt )
 // DrawCursor
 //
 //----------------------------------------------------------------------------
-void DrawCursor( HDC hDcTarget, POINT pt, float ZoomLevel, int Width, int Height )
+void DrawCursor( Gdiplus::Graphics& dstGraphics, POINT pt, float ZoomLevel, int Width, int Height )
 {
     RECT	rc;
+    const auto color = ColorFromColorRef(g_PenColor);
 
     if( g_DrawPointer ) {
 
-        Gdiplus::Graphics	dstGraphics(hDcTarget);
-        if( ( GetWindowLong( g_hWndMain, GWL_EXSTYLE ) & WS_EX_LAYERED ) == 0 )
-        {
-            dstGraphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-        }
-        Gdiplus::Color	color = ColorFromColorRef(g_PenColor);
         Gdiplus::Pen pen(color, static_cast<Gdiplus::REAL>(g_PenWidth));
 
         rc.left = pt.x - CURSOR_ARM_LENGTH;
@@ -6558,12 +7175,6 @@ void DrawCursor( HDC hDcTarget, POINT pt, float ZoomLevel, int Width, int Height
     } else if( DrawHighlightedCursor( ZoomLevel, Width, Height )) {
 
         OutputDebug(L"DrawHighlightedCursor: %d %d %d %d\n", pt.x, pt.y, g_PenWidth, g_PenWidth);
-        Gdiplus::Graphics	dstGraphics(hDcTarget);
-        if( ( GetWindowLong( g_hWndMain, GWL_EXSTYLE ) & WS_EX_LAYERED ) == 0 )
-        {
-            dstGraphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-        }
-        Gdiplus::Color	color = ColorFromColorRef(g_PenColor);
         Gdiplus::Pen pen(color, static_cast<Gdiplus::REAL>(g_PenWidth));
         Gdiplus::GraphicsPath path;
         path.StartFigure();
@@ -6578,20 +7189,21 @@ void DrawCursor( HDC hDcTarget, POINT pt, float ZoomLevel, int Width, int Height
 
     } else {
 
-        Gdiplus::Graphics	dstGraphics(hDcTarget);
-        {
-            if( ( GetWindowLong( g_hWndMain, GWL_EXSTYLE ) & WS_EX_LAYERED ) == 0 )
-            {
-                dstGraphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-            }
-            Gdiplus::Color	color = ColorFromColorRef(g_PenColor);
+        Gdiplus::SolidBrush solidBrush(color);
 
-            Gdiplus::SolidBrush solidBrush(color);
-
-            dstGraphics.FillEllipse(&solidBrush, static_cast<INT>(pt.x-g_PenWidth/2), static_cast<INT>(pt.y-g_PenWidth/2),
-                        static_cast<INT>(g_PenWidth), static_cast<INT>(g_PenWidth));
-        }
+        dstGraphics.FillEllipse(&solidBrush, static_cast<INT>(pt.x-g_PenWidth/2), static_cast<INT>(pt.y-g_PenWidth/2),
+                    static_cast<INT>(g_PenWidth), static_cast<INT>(g_PenWidth));
     }
+}
+
+void DrawCursor( HDC hDcTarget, POINT pt, float zoomLevel, int width, int height )
+{
+    Gdiplus::Graphics graphics(hDcTarget);
+    if( ( GetWindowLong( g_hWndMain, GWL_EXSTYLE ) & WS_EX_LAYERED ) == 0 )
+    {
+        graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+    }
+    DrawCursor(graphics, pt, zoomLevel, width, height);
 }
 
 //----------------------------------------------------------------------------
@@ -7705,10 +8317,11 @@ void ShowMainWindow(HWND hWnd, const MONITORINFO& monInfo, int width, int height
 // paint with GDI instead (layered LiveDraw window, no GPU, device loss).
 //
 //----------------------------------------------------------------------------
-static GpuZoomPresenter g_GpuZoomPresenter;
+
 
 bool PresentZoomWithGpu( HWND hWnd, const RECT& rcPaint, float zoomLevel, POINT cursorPos,
-                         int width, int height, bool animating, bool renderFractionalZoom )
+                         int width, int height, bool animating, bool renderFractionalZoom,
+                         const POINT* drawingCursor = nullptr )
 {
     if( !g_GpuZoomPresenter.HasSource() || width <= 0 || height <= 0 ||
         ( GetWindowLongPtr( hWnd, GWL_EXSTYLE ) & WS_EX_LAYERED ) )
@@ -7716,26 +8329,8 @@ bool PresentZoomWithGpu( HWND hWnd, const RECT& rcPaint, float zoomLevel, POINT 
         return false;
     }
 
-    D2D1_RECT_F source;
-    if( animating || renderFractionalZoom )
-    {
-        float sourceX;
-        float sourceY;
-        GetAnimatedZoomSourceCoordinates( zoomLevel, &cursorPos, width, height, &sourceX, &sourceY );
-        source = D2D1::RectF( sourceX, sourceY,
-                              sourceX + static_cast<float>( width ) / zoomLevel,
-                              sourceY + static_cast<float>( height ) / zoomLevel );
-    }
-    else
-    {
-        // Keep the integer viewport used by the drawing/typing hit-testing math.
-        int x;
-        int y;
-        GetZoomedTopLeftCoordinates( zoomLevel, &cursorPos, &x, width, &y, height );
-        source = D2D1::RectF( static_cast<float>( x ), static_cast<float>( y ),
-                              static_cast<float>( x + static_cast<int>( width / zoomLevel ) ),
-                              static_cast<float>( y + static_cast<int>( height / zoomLevel ) ) );
-    }
+    const auto source = GetZoomSource( zoomLevel, cursorPos, width, height, animating || renderFractionalZoom );
+    PrepareStaticZoomOverlay( source, drawingCursor, zoomLevel );
 
     // The backing bitmap does not change while the zoom animates, so skip
     // uploads until it settles; the settled frame repaints the whole window.
@@ -7805,6 +8400,8 @@ LRESULT APIENTRY MainWndProc(
     static int		width, height;
     static HDC		hdcScreen, hdcScreenCompat, hdcScreenCursorCompat, hdcScreenSaveCompat;
     static HBITMAP	hbmpCompat, hbmpDrawingCompat, hbmpCursorCompat;
+    static void* screenCompatBits;
+    static void* savedScreenBits;
     static RECT     cropRc{};
     static BITMAP	bmp;
     static BOOLEAN	g_TimerActive = FALSE;
@@ -7879,6 +8476,7 @@ LRESULT APIENTRY MainWndProc(
             rc.left = textPt.x - textWidth;
             rc.right = textPt.x;
             DrawText( hdcScreenCompat, line.c_str(), static_cast<int>(line.length()), &rc, DT_LEFT );
+            AddStaticZoomText( hdcScreenCompat, line.c_str(), static_cast<int>(line.length()), rc, true );
             rc.top += lineHeight;
         }
         if( !g_TextBuffer.empty() )
@@ -7891,6 +8489,7 @@ LRESULT APIENTRY MainWndProc(
             rc.left = textPt.x - (rc.right - rc.left);
             rc.right = textPt.x;
             DrawText( hdcScreenCompat, g_TextBuffer.c_str(), static_cast<int>(g_TextBuffer.length()), &rc, DT_LEFT );
+            AddStaticZoomText( hdcScreenCompat, g_TextBuffer.c_str(), static_cast<int>(g_TextBuffer.length()), rc, true );
         }
     };
 
@@ -8018,6 +8617,7 @@ LRESULT APIENTRY MainWndProc(
 
             // Detach the GPU frame only after hiding, so the window's GDI surface is never revealed.
             g_GpuZoomPresenter.ReleaseSource();
+            DestroyStaticZoomOverlay();
             DeleteObject( hbmpCompat );
         }
         if( invalidate )
@@ -9305,10 +9905,9 @@ LRESULT APIENTRY MainWndProc(
                         compatInfo.bmiHeader.biPlanes = 1;
                         compatInfo.bmiHeader.biBitCount = 32;
                         compatInfo.bmiHeader.biCompression = BI_RGB;
-                        void* compatBits = nullptr;
-                        hbmpCompat = CreateDIBSection( hdcScreen, &compatInfo, DIB_RGB_COLORS, &compatBits, nullptr, 0 );
+                        screenCompatBits = nullptr;
+                        hbmpCompat = CreateDIBSection( hdcScreen, &compatInfo, DIB_RGB_COLORS, &screenCompatBits, nullptr, 0 );
                         if( hbmpCompat ) {
-                            g_GpuZoomPresenter.SetSource( compatBits, bmp.bmWidth, bmp.bmHeight, bmp.bmWidth * 4 );
                             g_GdiSurfaceStale = TRUE;
                         } else {
                             hbmpCompat = CreateBitmap(bmp.bmWidth, bmp.bmHeight,
@@ -9317,9 +9916,22 @@ LRESULT APIENTRY MainWndProc(
                     }
                      SelectObject(hdcScreenCompat, hbmpCompat);
 
-                    // Create saved bitmap
-                    hbmpDrawingCompat = CreateBitmap(bmp.bmWidth, bmp.bmHeight,
-                        bmp.bmPlanes, bmp.bmBitsPixel, static_cast<CONST VOID *>(NULL));
+                    // Preserve the pristine capture separately; static-zoom ink is composited over it.
+                    BITMAPINFO savedInfo{};
+                    savedInfo.bmiHeader.biSize = sizeof(savedInfo.bmiHeader);
+                    savedInfo.bmiHeader.biWidth = bmp.bmWidth;
+                    savedInfo.bmiHeader.biHeight = -bmp.bmHeight;
+                    savedInfo.bmiHeader.biPlanes = 1;
+                    savedInfo.bmiHeader.biBitCount = 32;
+                    savedInfo.bmiHeader.biCompression = BI_RGB;
+                    savedScreenBits = nullptr;
+                    hbmpDrawingCompat = CreateDIBSection(hdcScreen, &savedInfo, DIB_RGB_COLORS,
+                                                         &savedScreenBits, nullptr, 0);
+                    if( !hbmpDrawingCompat )
+                    {
+                        hbmpDrawingCompat = CreateBitmap(bmp.bmWidth, bmp.bmHeight,
+                            bmp.bmPlanes, bmp.bmBitsPixel, static_cast<CONST VOID *>(NULL));
+                    }
                     SelectObject(hdcScreenSaveCompat, hbmpDrawingCompat);
 
                     // Create cursor save bitmap
@@ -9382,6 +9994,21 @@ LRESULT APIENTRY MainWndProc(
                         auto bitmap = GetCurrentObject( hdcSource, OBJ_BITMAP );
                         DeleteObject( bitmap );
                         DeleteDC( hdcSource );
+                    }
+
+                    DestroyStaticZoomOverlay();
+                    if( savedScreenBits && hbmpCompat &&
+                        !( GetWindowLongPtr( hWnd, GWL_EXSTYLE ) & WS_EX_LAYERED ) )
+                    {
+                        const bool overlay = CreateStaticZoomOverlay(hdcScreen, width, height);
+                        g_GpuZoomPresenter.SetSource(overlay ? savedScreenBits : screenCompatBits,
+                                                     width, height, width * 4);
+                    }
+                    else
+                    {
+                        g_staticZoomOverlayActive = false;
+                        g_GpuZoomPresenter.SetSource(screenCompatBits, bmp.bmWidth, bmp.bmHeight,
+                                                     bmp.bmWidth * 4);
                     }
 
                     // Create drawing pen
@@ -9523,6 +10150,7 @@ LRESULT APIENTRY MainWndProc(
             if (g_PenInverted) {
                 if (PopDrawUndo(hdcScreenCompat, &drawUndoList, width, height)) {
 
+                    PopStaticZoomOverlayUndo();
                     SaveCursorArea(hdcScreenCursorCompat, hdcScreenCompat, prevPt);
                     InvalidateRect(hWnd, NULL, FALSE);
                 }
@@ -9557,7 +10185,8 @@ LRESULT APIENTRY MainWndProc(
             SendPenMessage(hWnd, WM_MOUSEMOVE, lParam);
             SendPenMessage(hWnd, WM_LBUTTONUP, lParam);
             SendPenMessage(hWnd, WM_MOUSEMOVE, lParam);
-            PopDrawUndo(hdcScreenCompat, &drawUndoList, width, height);
+            if (PopDrawUndo(hdcScreenCompat, &drawUndoList, width, height))
+                PopStaticZoomOverlayUndo();
 
             // Enter tracing mode
             SendPenMessage(hWnd, WM_LBUTTONDOWN, lParam);
@@ -9769,8 +10398,10 @@ LRESULT APIENTRY MainWndProc(
                 if( !g_TextBuffer.empty() || !g_TextBufferPreviousLines.empty() ) {
 
                     PopDrawUndo(hdcScreenCompat, &drawUndoList, width, height); //***
+                    PopStaticZoomOverlayUndo();
                 }
                 PushDrawUndo(hdcScreenCompat, &drawUndoList, width, height);
+                PushStaticZoomOverlayUndo();
 
                 // Restore previous lines.
                 wParam = 'X';
@@ -9786,6 +10417,7 @@ LRESULT APIENTRY MainWndProc(
             else {
                 DrawText( hdcScreenCompat, &vKey, 1, &rc, DT_CALCRECT|DT_NOPREFIX);
                 DrawText( hdcScreenCompat, &vKey, 1, &rc, DT_LEFT|DT_NOPREFIX);
+                AddStaticZoomText( hdcScreenCompat, &vKey, 1, rc, false );
                 textPt.x += rc.right - rc.left;
             }
             InvalidateRect( hWnd, NULL, TRUE );
@@ -9804,7 +10436,6 @@ LRESULT APIENTRY MainWndProc(
 
     case WM_KEYUP:
         if( wParam == 'T' && (g_TypeMode == TypeModeOff)) {
-
             // lParam is 0 when we're resizing the font and so don't have a cursor that
             // we need to restore
             if( !g_Drawing && lParam == 0 ) {
@@ -9847,6 +10478,7 @@ LRESULT APIENTRY MainWndProc(
 
                 RestoreCursorArea( hdcScreenCompat, hdcScreenCursorCompat, prevPt );
                 PushDrawUndo( hdcScreenCompat, &drawUndoList, width, height );
+                PushStaticZoomOverlayUndo();
 
             } else if( !g_Drawing ) {
 
@@ -9885,6 +10517,7 @@ LRESULT APIENTRY MainWndProc(
                     newKey->rc.bottom = newKey->rc.top;
                     newKey->Next = typedKeyList;
                     typedKeyList = newKey;
+                    AddStaticZoomText( hdcScreenCompat, L"", 0, newKey->rc, false );
                 }
 
                 wParam = 'X';
@@ -9907,8 +10540,10 @@ LRESULT APIENTRY MainWndProc(
                         if( !g_TextBuffer.empty() || !g_TextBufferPreviousLines.empty() ) {
 
                             PopDrawUndo( hdcScreenCompat, &drawUndoList, width, height );
+                            PopStaticZoomOverlayUndo();
                         }
                         PushDrawUndo( hdcScreenCompat, &drawUndoList, width, height );
+                        PushStaticZoomOverlayUndo();
 
                         rc.left = textPt.x;
                         rc.top = textPt.y;
@@ -9945,6 +10580,7 @@ LRESULT APIENTRY MainWndProc(
 
                         typedKeyList = deletedKey->Next;
                         free(deletedKey);
+                        PopStaticZoomText();
 
                         // Refresh cursor if we deleted the last key
                         if( typedKeyList == NULL ) {
@@ -9992,6 +10628,7 @@ LRESULT APIENTRY MainWndProc(
                 // because we don't really handle going from white to black.
                 if( g_Zoomed && (g_TypeMode == TypeModeOff)) {
 
+                    DisableStaticZoomOverlay(screenCompatBits, width, height);
                     if( !g_Drawing ) {
 
                         SendMessage( hWnd, WM_LBUTTONDOWN, 0, MAKELPARAM( cursorPos.x, cursorPos.y));
@@ -10063,6 +10700,10 @@ LRESULT APIENTRY MainWndProc(
                     }
                     *penColor |= (0xFF << 24);
                 }
+                if( *penColor == COLOR_BLUR || PEN_COLOR_HIGHLIGHT(*penColor) )
+                {
+                    DisableStaticZoomOverlay(screenCompatBits, width, height);
+                }
                 hDrawingPen = CreatePen(PS_SOLID, g_PenWidth, *penColor & 0xFFFFFF);
 
                 SelectObject( hdcScreenCompat, hDrawingPen );
@@ -10087,6 +10728,7 @@ LRESULT APIENTRY MainWndProc(
             if( (GetKeyState( VK_CONTROL ) & 0x8000 ) && g_HaveDrawn && !g_Tracing ) {
 
                 if( PopDrawUndo( hdcScreenCompat, &drawUndoList, width, height )) {
+                    PopStaticZoomOverlayUndo();
 
                     if( g_Drawing ) {
 
@@ -10138,6 +10780,7 @@ LRESULT APIENTRY MainWndProc(
                 else {
                     BitBlt(hdcScreenCompat, 0, 0, bmp.bmWidth,
                         bmp.bmHeight, hdcScreenSaveCompat, 0, 0, SRCCOPY | CAPTUREBLT);
+                    ClearStaticZoomOverlay();
 
                     if (g_Drawing) {
 
@@ -10317,6 +10960,8 @@ LRESULT APIENTRY MainWndProc(
                         }
                     }
 
+                    SetStaticZoomShape(g_DrawingShape, g_rcRectangle, true);
+
                     if (g_rcRectangle.left != g_rcRectangle.right ||
                         g_rcRectangle.top != g_rcRectangle.bottom) {
 
@@ -10482,6 +11127,11 @@ LRESULT APIENTRY MainWndProc(
                     DrawCursor( hdcScreenCompat, currentPt, zoomLevel, width, height );
                 }
 
+                if( g_Tracing && !g_DrawingShape && (prevPt.x != currentPt.x || prevPt.y != currentPt.y) )
+                {
+                    AddStaticZoomLine(prevPt, currentPt);
+                }
+
                 if( g_DrawingShape ) {
 
                     InvalidateRect( hWnd, NULL, FALSE );
@@ -10546,6 +11196,7 @@ LRESULT APIENTRY MainWndProc(
             if( wParam != -1 ) {
 
                 PushDrawUndo( hdcScreenCompat, &drawUndoList, width, height );
+                PushStaticZoomOverlayUndo();
 
             } else {
 
@@ -10603,6 +11254,12 @@ LRESULT APIENTRY MainWndProc(
                 prevPt.x = LOWORD(lParam);
                 prevPt.y = HIWORD(lParam);
                 g_HaveDrawn = TRUE;
+                if( g_staticZoomOverlayActive )
+                    InvalidateRect(hWnd, nullptr, FALSE);
+                if( !g_DrawingShape )
+                {
+                    AddStaticZoomLine(prevPt, prevPt);
+                }
 
             } else {
 
@@ -10723,6 +11380,12 @@ LRESULT APIENTRY MainWndProc(
             lParam = MAKELPARAM( adjustPos.x, adjustPos.y );
 
             if( !g_DrawingShape ) {
+                if( prevPt.x != adjustPos.x || prevPt.y != adjustPos.y )
+                {
+                    AddStaticZoomLine(prevPt, adjustPos);
+                    if( g_staticZoomOverlayActive )
+                        InvalidateCursorMoveArea(hWnd, zoomLevel, width, height, adjustPos, prevPt, cursorPos);
+                }
 
                 // If the point has changed, draw a line to it
                 if (!PEN_COLOR_HIGHLIGHT(g_PenColor))
@@ -10794,6 +11457,7 @@ LRESULT APIENTRY MainWndProc(
                         }
                     }
                 }
+                SetStaticZoomShape(g_DrawingShape, g_rcRectangle, false);
                 // Draw final one using Gdi+
                 DrawShape( g_DrawingShape, hdcScreenCompat, &g_rcRectangle, true );
 
@@ -10807,6 +11471,8 @@ LRESULT APIENTRY MainWndProc(
             }
             g_Tracing = FALSE;
             g_DrawingShape = FALSE;
+            if( g_staticZoomOverlayActive )
+                InvalidateCursorMoveArea(hWnd, zoomLevel, width, height, prevPt, prevPt, cursorPos);
             OutputDebug( L"LBUTTONUP:" );
         }
         return TRUE;
@@ -10999,6 +11665,8 @@ LRESULT APIENTRY MainWndProc(
                 }
                 g_Drawing = FALSE;
                 g_Tracing = FALSE;
+                if( g_staticZoomOverlayActive )
+                    InvalidateRect(hWnd, nullptr, FALSE);
                 EnableDisableStickyKeys( TRUE );
                 SendMessage( hWnd, WM_USER_TYPING_OFF, 0, 0 );
 
@@ -12203,13 +12871,15 @@ LRESULT APIENTRY MainWndProc(
         }
         break;
 
-    case WM_PAINT:
+    case WM_PAINT: {
 
         hDc = BeginPaint(hWnd, &ps);
+        const POINT* drawingCursor = g_Drawing && !g_Tracing && g_TypeMode == TypeModeOff &&
+            !g_RecordCropping ? &prevPt : nullptr;
 
         if( ( ( g_RecordCropping == FALSE ) || ( zoomLevel == 1 ) ) && g_Zoomed &&
             PresentZoomWithGpu( hWnd, ps.rcPaint, zoomLevel, cursorPos, width, height, zoomAnimation.IsActive(),
-                                !g_Drawing && !g_Tracing && g_TypeMode == TypeModeOff ) ) {
+                                !g_Drawing && !g_Tracing && g_TypeMode == TypeModeOff, drawingCursor ) ) {
 
             // The GPU presenter drew the frame above the window's GDI surface. GDI is otherwise
             // not painted, so once per session seed that surface with the unzoomed capture: if DWM
@@ -12236,6 +12906,9 @@ LRESULT APIENTRY MainWndProc(
             OutputDebug( L"PAINT x: %d y: %d width: %d height: %d zoomLevel: %g\n",
                     cursorPos.x, cursorPos.y, width, height, zoomLevel );
             GetZoomedTopLeftCoordinates( zoomLevel, &cursorPos, &x, width, &y, height );
+            HDC hdcZoomSource = g_staticZoomOverlayActive ? hdcScreenSaveCompat : hdcScreenCompat;
+            HBITMAP hbmZoomSource = g_staticZoomOverlayActive ? hbmpDrawingCompat : hbmpCompat;
+            auto overlaySource = GetZoomSource(zoomLevel, cursorPos, width, height, false);
 #if SCALE_GDIPLUS
             if ( zoomLevel >= zoomTelescopeTarget )  {
                 // do a high-quality render
@@ -12245,16 +12918,18 @@ LRESULT APIENTRY MainWndProc(
                 ScaleImage( ps.hdc,
                             0, 0,
                             (float)bmp.bmWidth, (float)bmp.bmHeight,
-                            hbmpCompat,
+                            hbmZoomSource,
                             (float)x, (float)y,
                             width/zoomLevel, height/zoomLevel );
+                overlaySource.right = x + width / zoomLevel;
+                overlaySource.bottom = y + height / zoomLevel;
             } else {
                 // do a fast, less accurate render (but use smooth if enabled)
                 SetStretchBltMode( hDc, g_SmoothImage && !zoomAnimation.IsActive() ? HALFTONE : COLORONCOLOR );
                 StretchBlt( ps.hdc,
                         0, 0,
                         bmp.bmWidth, bmp.bmHeight,
-                        hdcScreenCompat,
+                        hdcZoomSource,
                         x, y,
                         (int) (width/zoomLevel), (int) (height/zoomLevel),
                         SRCCOPY);
@@ -12292,21 +12967,35 @@ LRESULT APIENTRY MainWndProc(
                 const int destY = static_cast<int>( std::lround( ( static_cast<float>( sourceTop ) - sourceY ) * zoomLevel ) );
                 const int destW = static_cast<int>( std::lround( static_cast<float>( srcW ) * zoomLevel ) );
                 const int destH = static_cast<int>( std::lround( static_cast<float>( srcH ) * zoomLevel ) );
+                if (destW > 0 && destH > 0)
+                {
+                    const float scaleX = static_cast<float>(srcW) / destW;
+                    const float scaleY = static_cast<float>(srcH) / destH;
+                    overlaySource = D2D1::RectF(sourceLeft - destX * scaleX, sourceTop - destY * scaleY,
+                        sourceLeft + (width - destX) * scaleX, sourceTop + (height - destY) * scaleY);
+                }
                 StretchBlt( ps.hdc,
                         destX, destY, destW, destH,
-                        hdcScreenCompat,
+                        hdcZoomSource,
                         sourceLeft, sourceTop, srcW, srcH,
                         SRCCOPY|CAPTUREBLT );
             } else {
                 StretchBlt( ps.hdc,
                         0, 0,
                         bmp.bmWidth, bmp.bmHeight,
-                        hdcScreenCompat,
+                        hdcZoomSource,
                         x, y,
                         static_cast<int>(width/zoomLevel), static_cast<int>(height/zoomLevel),
                         SRCCOPY|CAPTUREBLT );
             }
 #endif
+            if( g_staticZoomOverlayActive )
+            {
+                PrepareStaticZoomOverlay(overlaySource, drawingCursor, zoomLevel);
+                BLENDFUNCTION blend{ AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
+                AlphaBlend( ps.hdc, 0, 0, width, height, g_hdcStaticZoomOverlay,
+                            0, 0, width, height, blend );
+            }
         } else if( g_TimerActive ) {
 
             RevealGdiSurface( hWnd, ps.rcPaint );
@@ -12413,6 +13102,7 @@ LRESULT APIENTRY MainWndProc(
         }
         EndPaint(hWnd, &ps);
         return TRUE;
+    }
 
     case WM_WTSSESSION_CHANGE:
         //
