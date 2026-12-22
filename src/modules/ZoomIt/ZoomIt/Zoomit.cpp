@@ -12662,6 +12662,7 @@ LRESULT CALLBACK LiveZoomWndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM 
             sourceRectHeight = lastSourceRect.bottom - lastSourceRect.top;
             moveWidth = sourceRectWidth/LIVEZOOM_MOVE_REGIONS;
             moveHeight = sourceRectHeight/LIVEZOOM_MOVE_REGIONS;
+            const bool animatingFrame = zoomAnimation.IsActive();
             if( zoomAnimation.IsActive() ) {
 
                 // Force interpolated magnification while the scale changes so sub-pixel motion is smooth, not blocky.
@@ -12778,6 +12779,19 @@ LRESULT CALLBACK LiveZoomWndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM 
                 lastSourceRect = sourceRect;
             }
             lastCursorPos = cursorPos;
+
+            // While the zoom animates, anchor the transform with a fractional source origin. The
+            // integer source rectangle only moves in whole desktop pixels, which become
+            // zoomLevel-sized jumps on screen and make the animation jerky.
+            if( animatingFrame && matrix.v[0][0] && !g_ZoomOnLiveZoom ) {
+
+                const POINT monitorCursorPos{ cursorPos.x - monInfo.rcMonitor.left, cursorPos.y - monInfo.rcMonitor.top };
+                float sourceX;
+                float sourceY;
+                GetAnimatedZoomSourceCoordinates( zoomLevel, &monitorCursorPos, width, height, &sourceX, &sourceY );
+                matrix.v[0][2] = -( static_cast<float>( monInfo.rcMonitor.left ) + sourceX ) * zoomLevel;
+                matrix.v[1][2] = -( static_cast<float>( monInfo.rcMonitor.top ) + sourceY ) * zoomLevel;
+            }
 
             // Update source and zoom if necessary
             if( matrix.v[0][0] ) {
