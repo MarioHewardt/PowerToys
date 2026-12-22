@@ -206,6 +206,8 @@ static DictationSession& GetDictationSession()
 }
 
 BOOLEAN	g_ZoomOnLiveZoom = FALSE;
+static RECT g_LiveZoomSourceRect;
+static float g_LiveZoomLevel;
 DWORD	g_PenWidth = PEN_WIDTH;
 float   g_BlurRadius = NORMAL_BLUR_RADIUS;
 HWND	hWndOptions = NULL;
@@ -7810,8 +7812,6 @@ LRESULT APIENTRY MainWndProc(
     static TypeModeState g_TypeMode = TypeModeOff;
     static BOOLEAN	g_HaveTyped = FALSE;
     static DEVMODE	secondaryDevMode;
-    static RECT		g_LiveZoomSourceRect;
-    static float	g_LiveZoomLevel;
     static float	zoomLevel;
     static float	zoomTelescopeTarget;
     static ZoomAnimation zoomAnimation;
@@ -7944,7 +7944,27 @@ LRESULT APIENTRY MainWndProc(
                 GetCursorPos( &cursorPos );
                 cursorPos = ScalePointInRects( cursorPos, monInfo.rcMonitor, g_LiveZoomSourceRect );
                 SetCursorPos( cursorPos.x, cursorPos.y );
+                // Keep the drawing above the magnifier until the saved live view is ready.
+                // If it cannot be excluded from capture, hide it before restoring live zoom.
+                HWND excludedWindow = hWnd;
+                const bool coverLiveZoom = !g_fullScreenWorkaround &&
+                    pMagSetWindowFilterList( g_hWndLiveZoomMag, MW_FILTERMODE_EXCLUDE, 1, &excludedWindow ) &&
+                    SetWindowPos( g_hWndLiveZoom, hWnd, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE );
+                if( !coverLiveZoom )
+                {
+                    ShowWindow( hWnd, SW_HIDE );
+                }
                 SendMessage( hWnd, WM_HOTKEY, LIVE_HOTKEY, 0 );
+                if( coverLiveZoom && IsWindowVisible( g_hWndLiveZoom ) )
+                {
+                    UpdateWindow( g_hWndLiveZoomMag );
+                    if( const auto dwmapi = GetModuleHandle( L"dwmapi.dll" ) )
+                    {
+                        const auto flush = reinterpret_cast<HRESULT (WINAPI*)()>(GetProcAddress( dwmapi, "DwmFlush" ));
+                        if( flush )
+                            flush();
+                    }
+                }
             }
             else if( lParam != SHALLOW_ZOOM )
             {
@@ -7969,7 +7989,10 @@ LRESULT APIENTRY MainWndProc(
             // Restore live zoom if we came from that mode
             if( g_ZoomOnLiveZoom )
             {
-                SendMessage( g_hWndLiveZoom, WM_USER_SET_ZOOM, static_cast<WPARAM>(g_LiveZoomLevel), reinterpret_cast<LPARAM>(&g_LiveZoomSourceRect) );
+                if( g_fullScreenWorkaround )
+                {
+                    SendMessage( g_hWndLiveZoom, WM_USER_SET_ZOOM, static_cast<WPARAM>(g_LiveZoomLevel), reinterpret_cast<LPARAM>(&g_LiveZoomSourceRect) );
+                }
                 g_ZoomOnLiveZoom = FALSE;
                 forcePenResize = TRUE;
             }
@@ -8814,7 +8837,7 @@ LRESULT APIENTRY MainWndProc(
                     } else {
 
                         OutputDebug(L"Show liveZoom\n");
-                        ShowWindow( g_hWndLiveZoom, SW_SHOW );
+                        ShowWindow( g_hWndLiveZoom, g_ZoomOnLiveZoom && !g_fullScreenWorkaround ? SW_SHOWNA : SW_SHOW );
                     }
 #if WINDOWS_CURSOR_RECORDING_WORKAROUND
                     }
@@ -12520,11 +12543,12 @@ LRESULT CALLBACK LiveZoomWndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM 
     case WM_SHOWWINDOW:
         if( wParam == TRUE ) {
 
+            const bool restoringWindowedZoom = g_ZoomOnLiveZoom && !g_fullScreenWorkaround;
             animationSmoothingForced = FALSE;
             KillTimer( hWnd, 1 );
 
             // The cached control relinquishes cursor rendering while hidden. Restore it before live zoom is shown.
-            if( !g_fullScreenWorkaround )
+            if( !g_fullScreenWorkaround && !restoringWindowedZoom )
                 SendMessage( hWnd, WM_USER_MAGNIFY_CURSOR, TRUE, 0 );
 
             if( !g_fullScreenWorkaround && pMagSetLensUseBitmapSmoothing )
@@ -12547,12 +12571,28 @@ LRESULT CALLBACK LiveZoomWndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM 
                     monInfo.rcMonitor.right - monInfo.rcMonitor.left,
                     monInfo.rcMonitor.bottom - monInfo.rcMonitor.top,
                     SWP_NOACTIVATE | SWP_NOZORDER );
-                UpdateWindow(hWnd);
+                if( !restoringWindowedZoom )
+                    UpdateWindow( hWnd );
             }
 
             // Are we coming back from a static zoom that
             // was started while we were live zoomed?
-            if( g_ZoomOnLiveZoom ) {
+            if( restoringWindowedZoom ) {
+
+                lastSourceRect = g_LiveZoomSourceRect;
+                zoomLevel = zoomTelescopeTarget = g_LiveZoomLevel;
+                zoomAnimation.Stop( zoomLevel );
+                matrix = {};
+                matrix.v[0][0] = matrix.v[1][1] = zoomLevel;
+                matrix.v[0][2] = -static_cast<float>(lastSourceRect.left) * zoomLevel;
+                matrix.v[1][2] = -static_cast<float>(lastSourceRect.top) * zoomLevel;
+                matrix.v[2][2] = 1.0f;
+                pMagSetWindowTransform( g_hWndLiveZoomMag, &matrix );
+                SendMessage( hWnd, WM_USER_MAGNIFY_CURSOR, TRUE, 0 );
+                pSetLayeredWindowAttributes( hWnd, 0, 255, LWA_ALPHA );
+                InvalidateRect( g_hWndLiveZoomMag, nullptr, FALSE );
+
+            } else if( g_ZoomOnLiveZoom ) {
 
                 // Force a zoom to 2x without telescope
                 zoomTelescopeTarget = 2.0;
@@ -12589,7 +12629,8 @@ LRESULT CALLBACK LiveZoomWndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM 
             SetCursorPos( lastCursorPos.x, lastCursorPos.y );
 
             SetTimer( hWnd, 0, ZOOM_ANIMATION_FRAME_TIME, NULL );
-            SendMessage( hWnd, WM_TIMER, 0, 0);
+            if( !restoringWindowedZoom )
+                SendMessage( hWnd, WM_TIMER, 0, 0 );
 
         } else {
 
