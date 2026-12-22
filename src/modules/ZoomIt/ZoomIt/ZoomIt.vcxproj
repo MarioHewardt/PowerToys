@@ -495,6 +495,9 @@
       <PrecompiledHeader Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">Use</PrecompiledHeader>
       <PrecompiledHeader Condition="'$(Configuration)|$(Platform)'=='Release|x64'">Use</PrecompiledHeader>
     </ClCompile>
+    <ClCompile Include="GpuZoomPresenter.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
     <ClCompile Include="ZoomAnimation.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
@@ -556,6 +559,7 @@
     <ClInclude Include="WebcamCapture.h" />
     <ClInclude Include="BackgroundBlur.h" />
     <ClInclude Include="WebcamPreviewWindow.h" />
+    <ClInclude Include="GpuZoomPresenter.h" />
     <ClInclude Include="ZoomAnimation.h" />
     <ClInclude Include="ZoomIt.h" />
     <ClInclude Include="ZoomItMessages.h" />

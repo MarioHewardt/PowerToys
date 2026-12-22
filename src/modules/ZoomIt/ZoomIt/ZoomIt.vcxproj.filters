@@ -60,6 +60,9 @@
     <ClCompile Include="VideoRecordingSession.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="GpuZoomPresenter.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="ZoomAnimation.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
@@ -243,6 +246,9 @@
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="VideoRecordingSession.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="GpuZoomPresenter.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="ZoomAnimation.h">

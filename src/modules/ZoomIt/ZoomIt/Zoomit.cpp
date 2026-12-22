@@ -22,6 +22,7 @@
 #include "PanoramaCapture.h"
 #include "ImageEncoder.h"
 #include "ZoomAnimation.h"
+#include "GpuZoomPresenter.h"
 #include "ClipboardPayload.h"
 #include "PasteChaperone.h"
 #include "DictationSession.h"
@@ -7694,6 +7695,102 @@ void ShowMainWindow(HWND hWnd, const MONITORINFO& monInfo, int width, int height
 
 //----------------------------------------------------------------------------
 //
+// PresentZoomWithGpu
+//
+// Presents the zoomed view of the static zoom backing bitmap with Direct2D
+// into a DirectComposition swap chain, mirroring the source rectangle and
+// filtering of the GDI StretchBlt path. Returns false when the caller must
+// paint with GDI instead (layered LiveDraw window, no GPU, device loss).
+//
+//----------------------------------------------------------------------------
+static GpuZoomPresenter g_GpuZoomPresenter;
+
+bool PresentZoomWithGpu( HWND hWnd, const RECT& rcPaint, float zoomLevel, POINT cursorPos,
+                         int width, int height, bool animating, bool renderFractionalZoom )
+{
+    if( !g_GpuZoomPresenter.HasSource() || width <= 0 || height <= 0 ||
+        ( GetWindowLongPtr( hWnd, GWL_EXSTYLE ) & WS_EX_LAYERED ) )
+    {
+        return false;
+    }
+
+    D2D1_RECT_F source;
+    if( animating || renderFractionalZoom )
+    {
+        float sourceX;
+        float sourceY;
+        GetAnimatedZoomSourceCoordinates( zoomLevel, &cursorPos, width, height, &sourceX, &sourceY );
+        source = D2D1::RectF( sourceX, sourceY,
+                              sourceX + static_cast<float>( width ) / zoomLevel,
+                              sourceY + static_cast<float>( height ) / zoomLevel );
+    }
+    else
+    {
+        // Keep the integer viewport used by the drawing/typing hit-testing math.
+        int x;
+        int y;
+        GetZoomedTopLeftCoordinates( zoomLevel, &cursorPos, &x, width, &y, height );
+        source = D2D1::RectF( static_cast<float>( x ), static_cast<float>( y ),
+                              static_cast<float>( x + static_cast<int>( width / zoomLevel ) ),
+                              static_cast<float>( y + static_cast<int>( height / zoomLevel ) ) );
+    }
+
+    // The backing bitmap does not change while the zoom animates, so skip
+    // uploads until it settles; the settled frame repaints the whole window.
+    RECT dirtySource{};
+    const RECT* dirty = nullptr;
+    if( !animating )
+    {
+        const float scaleX = ( source.right - source.left ) / static_cast<float>( width );
+        const float scaleY = ( source.bottom - source.top ) / static_cast<float>( height );
+        // Pad for the filter footprint so interpolated edges stay current.
+        constexpr LONG filterMargin = 2;
+        dirtySource.left = static_cast<LONG>( std::floor( source.left + rcPaint.left * scaleX ) ) - filterMargin;
+        dirtySource.top = static_cast<LONG>( std::floor( source.top + rcPaint.top * scaleY ) ) - filterMargin;
+        dirtySource.right = static_cast<LONG>( std::ceil( source.left + rcPaint.right * scaleX ) ) + filterMargin;
+        dirtySource.bottom = static_cast<LONG>( std::ceil( source.top + rcPaint.bottom * scaleY ) ) + filterMargin;
+        dirty = &dirtySource;
+    }
+
+    GpuZoomPresenter::Filter filter = GpuZoomPresenter::Filter::Nearest;
+    if( animating )
+    {
+        filter = GpuZoomPresenter::Filter::Linear;
+    }
+    else if( g_SmoothImage )
+    {
+        filter = GpuZoomPresenter::Filter::HighQuality;
+    }
+    return g_GpuZoomPresenter.Present( hWnd, static_cast<UINT>( width ), static_cast<UINT>( height ), source, dirty, filter );
+}
+
+//----------------------------------------------------------------------------
+//
+// RevealGdiSurface
+//
+// Detaches GPU content before a GDI paint. GDI only repaints rcPaint, so
+// request a full repaint when the rest of the GDI surface may be stale.
+//
+//----------------------------------------------------------------------------
+void RevealGdiSurface( HWND hWnd, const RECT& rcPaint )
+{
+    if( !g_GpuZoomPresenter.IsShowing() )
+    {
+        return;
+    }
+    g_GpuZoomPresenter.Hide();
+
+    RECT client;
+    GetClientRect( hWnd, &client );
+    if( rcPaint.left > client.left || rcPaint.top > client.top ||
+        rcPaint.right < client.right || rcPaint.bottom < client.bottom )
+    {
+        InvalidateRect( hWnd, nullptr, FALSE );
+    }
+}
+
+//----------------------------------------------------------------------------
+//
 // MainWndProc
 //
 //----------------------------------------------------------------------------
@@ -7718,6 +7815,7 @@ LRESULT APIENTRY MainWndProc(
     static float	zoomLevel;
     static float	zoomTelescopeTarget;
     static ZoomAnimation zoomAnimation;
+    static BOOLEAN	g_GdiSurfaceStale = TRUE;
     static POINT	cursorPos;
     static POINT	savedCursorPos;
     static RECT		cursorRc;
@@ -7878,13 +7976,16 @@ LRESULT APIENTRY MainWndProc(
             DeleteDC( hdcScreenCompat );
             DeleteDC( hdcScreenCursorCompat );
             DeleteDC( hdcScreenSaveCompat );
-            DeleteObject( hbmpCompat );
             DeleteObject (hbmpCursorCompat );
             DeleteObject( hbmpDrawingCompat );
             DeleteObject( hDrawingPen );
 
             SetFocus( g_ActiveWindow );
             ShowWindow( hWnd, SW_HIDE );
+
+            // Detach the GPU frame only after hiding, so the window's GDI surface is never revealed.
+            g_GpuZoomPresenter.ReleaseSource();
+            DeleteObject( hbmpCompat );
         }
         if( invalidate )
         {
@@ -9161,8 +9262,26 @@ LRESULT APIENTRY MainWndProc(
                     bmp.bmWidth = width;
                     bmp.bmHeight = height;
                     bmp.bmWidthBytes = ((bmp.bmWidth + 15) &~15)/8;
-                    hbmpCompat = CreateBitmap(bmp.bmWidth, bmp.bmHeight,
-                        bmp.bmPlanes, bmp.bmBitsPixel, static_cast<CONST VOID *>(NULL));
+                    // A top-down 32bpp DIB section behaves like the screen-compatible bitmap for GDI
+                    // while exposing its pixels so the GPU presenter can upload just the changed areas.
+                    {
+                        BITMAPINFO compatInfo{};
+                        compatInfo.bmiHeader.biSize = sizeof( compatInfo.bmiHeader );
+                        compatInfo.bmiHeader.biWidth = bmp.bmWidth;
+                        compatInfo.bmiHeader.biHeight = -bmp.bmHeight;
+                        compatInfo.bmiHeader.biPlanes = 1;
+                        compatInfo.bmiHeader.biBitCount = 32;
+                        compatInfo.bmiHeader.biCompression = BI_RGB;
+                        void* compatBits = nullptr;
+                        hbmpCompat = CreateDIBSection( hdcScreen, &compatInfo, DIB_RGB_COLORS, &compatBits, nullptr, 0 );
+                        if( hbmpCompat ) {
+                            g_GpuZoomPresenter.SetSource( compatBits, bmp.bmWidth, bmp.bmHeight, bmp.bmWidth * 4 );
+                            g_GdiSurfaceStale = TRUE;
+                        } else {
+                            hbmpCompat = CreateBitmap(bmp.bmWidth, bmp.bmHeight,
+                                bmp.bmPlanes, bmp.bmBitsPixel, static_cast<CONST VOID *>(NULL));
+                        }
+                    }
                      SelectObject(hdcScreenCompat, hbmpCompat);
 
                     // Create saved bitmap
@@ -9247,6 +9366,11 @@ LRESULT APIENTRY MainWndProc(
                     OutputDebug( L"active window: %x\n", PtrToLong(g_ActiveWindow) );
 
                     if( lParam != LIVE_DRAW_ZOOM) {
+
+                        // Put the unzoomed first frame in the GPU visual while the window is still
+                        // hidden, so showing it never reveals a stale GDI surface.
+                        const RECT fullFrame{ 0, 0, width, height };
+                        PresentZoomWithGpu( hWnd, fullFrame, 1.0f, cursorPos, width, height, false, true );
 
                         OutputDebug(L"Calling ShowMainWindow\n");
                         ShowMainWindow(hWnd, monInfo, width, height);
@@ -12041,8 +12165,25 @@ LRESULT APIENTRY MainWndProc(
 
         hDc = BeginPaint(hWnd, &ps);
 
-        if( ( ( g_RecordCropping == FALSE ) || ( zoomLevel == 1 ) ) && g_Zoomed ) {
+        if( ( ( g_RecordCropping == FALSE ) || ( zoomLevel == 1 ) ) && g_Zoomed &&
+            PresentZoomWithGpu( hWnd, ps.rcPaint, zoomLevel, cursorPos, width, height, zoomAnimation.IsActive(),
+                                !g_Drawing && !g_Tracing && g_TypeMode == TypeModeOff ) ) {
 
+            // The GPU presenter drew the frame above the window's GDI surface. GDI is otherwise
+            // not painted, so once per session seed that surface with the unzoomed capture: if DWM
+            // composes it (e.g. while the window is being shown) it matches the desktop beneath.
+            if( g_GdiSurfaceStale ) {
+
+                BitBlt( ps.hdc, 0, 0, width, height, hdcScreenCompat, 0, 0, SRCCOPY );
+                RECT client;
+                GetClientRect( hWnd, &client );
+                g_GdiSurfaceStale = ps.rcPaint.left > client.left || ps.rcPaint.top > client.top ||
+                                    ps.rcPaint.right < client.right || ps.rcPaint.bottom < client.bottom;
+            }
+
+        } else if( ( ( g_RecordCropping == FALSE ) || ( zoomLevel == 1 ) ) && g_Zoomed ) {
+
+            RevealGdiSurface( hWnd, ps.rcPaint );
             OutputDebug( L"PAINT x: %d y: %d width: %d height: %d zoomLevel: %g\n",
                     cursorPos.x, cursorPos.y, width, height, zoomLevel );
             GetZoomedTopLeftCoordinates( zoomLevel, &cursorPos, &x, width, &y, height );
@@ -12118,6 +12259,8 @@ LRESULT APIENTRY MainWndProc(
             }
 #endif
         } else if( g_TimerActive ) {
+
+            RevealGdiSurface( hWnd, ps.rcPaint );
 
             // Fill background (white by default, black if saved as 1)
             rc.top = rc.left = 0;
