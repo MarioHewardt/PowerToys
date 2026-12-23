@@ -6595,6 +6595,7 @@ void DrawStaticZoomInk(Gdiplus::Graphics& graphics, const StaticZoomInk& ink)
         path.AddLine(static_cast<INT>(leftX), static_cast<INT>(leftY), static_cast<INT>(x2), static_cast<INT>(y2));
         path.AddLine(static_cast<INT>(x2), static_cast<INT>(y2), static_cast<INT>(rightX), static_cast<INT>(rightY));
         path.AddLine(static_cast<INT>(rightX), static_cast<INT>(rightY), static_cast<INT>(midX), static_cast<INT>(midY));
+        pen.SetLineJoin(Gdiplus::LineJoinRound);
         graphics.DrawPath(&pen, &path);
         break;
     }
