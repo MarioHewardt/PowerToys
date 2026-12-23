@@ -224,8 +224,17 @@ struct StaticZoomInk
     std::wstring text;
     LOGFONTW font{};
     bool rightAlign = false;
+    bool strokeStart = false;
+    bool preview = false;
 };
 static std::vector<StaticZoomInk> g_staticZoomInk;
+// Highlight and blur transform the pixels beneath them, so they are applied at source
+// resolution to a copy of the capture that the GPU presents beneath the vector overlay.
+static HDC g_hdcStaticZoomBase;
+static HBITMAP g_hbmpStaticZoomBase;
+static BYTE* g_staticZoomBaseBits;
+static const BYTE* g_staticZoomCaptureBits;
+static std::vector<BYTE> g_staticZoomBaseSnapshot;
 static StaticZoomInk g_staticZoomTypingCursor;
 static bool g_staticZoomTypingCursorVisible;
 static std::vector<size_t> g_staticZoomOverlayUndo;
@@ -6362,7 +6371,7 @@ VOID DrawShape( DWORD Shape, HDC hDc, RECT *Rect, bool UseGdiPlus = false )
     if( pBrush ) delete pBrush;
 }
 
-bool CreateStaticZoomOverlay(HDC referenceDc, int width, int height)
+bool CreateStaticZoomOverlay(HDC referenceDc, int width, int height, const void* captureBits)
 {
     if (width <= 0 || height <= 0)
         return false;
@@ -6395,7 +6404,170 @@ bool CreateStaticZoomOverlay(HDC referenceDc, int width, int height)
     g_staticZoomOverlayHeight = height;
     g_staticZoomOverlayNeedsRedraw = true;
     g_staticZoomOverlayActive = true;
+    g_staticZoomCaptureBits = static_cast<const BYTE*>(captureBits);
     return true;
+}
+
+bool IsStaticZoomBaseInk(const StaticZoomInk& ink)
+{
+    return ink.shape != STATIC_ZOOM_INK_TEXT &&
+        (PEN_COLOR_HIGHLIGHT(ink.color) || (ink.color & 0xFFFFFF) == COLOR_BLUR);
+}
+
+bool IsStaticZoomBlurPreview(const StaticZoomInk& ink)
+{
+    return ink.preview && (ink.color & 0xFFFFFF) == COLOR_BLUR;
+}
+
+size_t GetStaticZoomBaseSize()
+{
+    return static_cast<size_t>(g_staticZoomOverlayWidth) * g_staticZoomOverlayHeight * 4;
+}
+
+bool EnsureStaticZoomBase()
+{
+    if (g_staticZoomBaseBits)
+        return true;
+    if (!g_staticZoomCaptureBits || !g_hdcStaticZoomOverlay)
+        return false;
+
+    BITMAPINFO bitmapInfo{};
+    bitmapInfo.bmiHeader.biSize = sizeof(bitmapInfo.bmiHeader);
+    bitmapInfo.bmiHeader.biWidth = g_staticZoomOverlayWidth;
+    bitmapInfo.bmiHeader.biHeight = -g_staticZoomOverlayHeight;
+    bitmapInfo.bmiHeader.biPlanes = 1;
+    bitmapInfo.bmiHeader.biBitCount = 32;
+    bitmapInfo.bmiHeader.biCompression = BI_RGB;
+    BYTE* bits = nullptr;
+    HBITMAP bitmap = CreateDIBSection(g_hdcStaticZoomOverlay, &bitmapInfo, DIB_RGB_COLORS,
+                                      reinterpret_cast<void**>(&bits), nullptr, 0);
+    HDC dc = CreateCompatibleDC(g_hdcStaticZoomOverlay);
+    if (!bitmap || !dc)
+    {
+        if (bitmap)
+            DeleteObject(bitmap);
+        if (dc)
+            DeleteDC(dc);
+        return false;
+    }
+    SelectObject(dc, bitmap);
+    memcpy(bits, g_staticZoomCaptureBits, GetStaticZoomBaseSize());
+    g_hdcStaticZoomBase = dc;
+    g_hbmpStaticZoomBase = bitmap;
+    g_staticZoomBaseBits = bits;
+    g_GpuZoomPresenter.SetSource(bits, g_staticZoomOverlayWidth, g_staticZoomOverlayHeight,
+                                 g_staticZoomOverlayWidth * 4);
+    return true;
+}
+
+void SnapshotStaticZoomBase()
+{
+    GdiFlush();
+    g_staticZoomBaseSnapshot.assign(g_staticZoomBaseBits, g_staticZoomBaseBits + GetStaticZoomBaseSize());
+}
+
+void ApplyStaticZoomBaseInk(const StaticZoomInk& ink)
+{
+    if (!EnsureStaticZoomBase())
+        return;
+
+    if (ink.shape != 0)
+    {
+        // DrawShape renders with the current pen, so substitute the recorded one.
+        const DWORD penColor = g_PenColor;
+        const DWORD penWidth = g_PenWidth;
+        g_PenColor = ink.color;
+        g_PenWidth = ink.penWidth;
+        RECT bounds = ink.bounds;
+        DrawShape(ink.shape, g_hdcStaticZoomBase, &bounds, true);
+        g_PenColor = penColor;
+        g_PenWidth = penWidth;
+        return;
+    }
+
+    const bool blur = (ink.color & 0xFFFFFF) == COLOR_BLUR;
+    if (ink.strokeStart && !blur)
+        SnapshotStaticZoomBase();
+
+    const POINT start{ ink.bounds.left, ink.bounds.top };
+    const POINT end{ ink.bounds.right, ink.bounds.bottom };
+    Gdiplus::Rect bounds = GetLineBounds(start, end, ink.penWidth);
+    if (!bounds.Intersect(Gdiplus::Rect(0, 0, g_staticZoomOverlayWidth, g_staticZoomOverlayHeight)))
+        return;
+
+    Gdiplus::Bitmap mask(bounds.Width, bounds.Height, PixelFormat32bppARGB);
+    {
+        Gdiplus::Graphics graphics(&mask);
+        graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        graphics.TranslateTransform(static_cast<Gdiplus::REAL>(-bounds.X), static_cast<Gdiplus::REAL>(-bounds.Y));
+        const Gdiplus::Color opaque(255, 0, 0, 0);
+        const auto width = static_cast<Gdiplus::REAL>(ink.penWidth);
+        if (start.x == end.x && start.y == end.y)
+        {
+            Gdiplus::SolidBrush brush(opaque);
+            graphics.FillEllipse(&brush, start.x - width / 2, start.y - width / 2, width, width);
+        }
+        else
+        {
+            Gdiplus::Pen pen(opaque, width);
+            pen.SetLineCap(Gdiplus::LineCapRound, Gdiplus::LineCapRound, Gdiplus::DashCapRound);
+            graphics.DrawLine(&pen, static_cast<INT>(start.x), static_cast<INT>(start.y),
+                              static_cast<INT>(end.x), static_cast<INT>(end.y));
+        }
+    }
+    Gdiplus::BitmapData maskData;
+    Gdiplus::Rect maskRect(0, 0, bounds.Width, bounds.Height);
+    if (mask.LockBits(&maskRect, Gdiplus::ImageLockModeRead, PixelFormat32bppARGB, &maskData) != Gdiplus::Ok)
+        return;
+    BYTE* maskBits = static_cast<BYTE*>(maskData.Scan0);
+
+    GdiFlush();
+    if (blur)
+    {
+        Gdiplus::Bitmap* blurred = CreateGdiplusBitmap(g_hdcStaticZoomBase, bounds.X, bounds.Y,
+                                                       bounds.Width, bounds.Height);
+        BitmapBlur(blurred);
+        BlurScreen(g_hdcStaticZoomBase, &bounds, blurred, maskBits);
+        delete blurred;
+    }
+    else
+    {
+        // Blend against the image from before the stroke so overlapping segments don't darken.
+        const BYTE* before = g_staticZoomBaseSnapshot.size() == GetStaticZoomBaseSize() ?
+            g_staticZoomBaseSnapshot.data() : g_staticZoomBaseBits;
+        const Gdiplus::Color color(ink.color);
+        for (int y = 0; y < bounds.Height; ++y)
+        {
+            const BYTE* maskRow = maskBits + static_cast<size_t>(y) * maskData.Stride;
+            const size_t row = (static_cast<size_t>(bounds.Y + y) * g_staticZoomOverlayWidth + bounds.X) * 4;
+            for (int x = 0; x < bounds.Width; ++x)
+            {
+                if (maskRow[x * 4 + 3] == 0)
+                    continue;
+                const size_t index = row + static_cast<size_t>(x) * 4;
+                const COLORREF blended = BlendColors(RGB(before[index + 2], before[index + 1], before[index]), color);
+                g_staticZoomBaseBits[index + 0] = GetBValue(blended);
+                g_staticZoomBaseBits[index + 1] = GetGValue(blended);
+                g_staticZoomBaseBits[index + 2] = GetRValue(blended);
+            }
+        }
+    }
+    mask.UnlockBits(&maskData);
+}
+
+void RebuildStaticZoomBase()
+{
+    if (!g_staticZoomBaseBits)
+        return;
+    GdiFlush();
+    memcpy(g_staticZoomBaseBits, g_staticZoomCaptureBits, GetStaticZoomBaseSize());
+    g_staticZoomBaseSnapshot.clear();
+    for (const auto& ink : g_staticZoomInk)
+    {
+        if (IsStaticZoomBaseInk(ink) && !IsStaticZoomBlurPreview(ink))
+            ApplyStaticZoomBaseInk(ink);
+    }
+    InvalidateRect(g_hWndMain, nullptr, FALSE);
 }
 
 void DestroyStaticZoomOverlay()
@@ -6408,6 +6580,15 @@ void DestroyStaticZoomOverlay()
     g_staticZoomCursorBounds = {};
     g_staticZoomCursorBackground.clear();
     g_staticZoomTypingCursorVisible = false;
+    if (g_hdcStaticZoomBase)
+        DeleteDC(g_hdcStaticZoomBase);
+    if (g_hbmpStaticZoomBase)
+        DeleteObject(g_hbmpStaticZoomBase);
+    g_hdcStaticZoomBase = nullptr;
+    g_hbmpStaticZoomBase = nullptr;
+    g_staticZoomBaseBits = nullptr;
+    g_staticZoomCaptureBits = nullptr;
+    std::vector<BYTE>().swap(g_staticZoomBaseSnapshot);
     if (g_hdcStaticZoomOverlay)
         DeleteDC(g_hdcStaticZoomOverlay);
     if (g_hbmpStaticZoomOverlay)
@@ -6449,6 +6630,7 @@ void PopStaticZoomOverlayUndo()
     g_staticZoomInk.resize(g_staticZoomOverlayUndo.back());
     g_staticZoomOverlayUndo.pop_back();
     g_staticZoomShapePreview = false;
+    RebuildStaticZoomBase();
     RedrawStaticZoomOverlay();
 }
 
@@ -6459,6 +6641,7 @@ void ClearStaticZoomOverlay()
     g_staticZoomInk.clear();
     g_staticZoomOverlayUndo.clear();
     g_staticZoomShapePreview = false;
+    RebuildStaticZoomBase();
     RedrawStaticZoomOverlay();
 }
 
@@ -6479,6 +6662,9 @@ D2D1_RECT_F GetZoomSource(float zoomLevel, POINT cursorPos, int width, int heigh
 
 void DrawStaticZoomInk(Gdiplus::Graphics& graphics, const StaticZoomInk& ink)
 {
+    // Highlight and blur live in the base image; only a pending blur shape is outlined here.
+    if (IsStaticZoomBaseInk(ink) && !IsStaticZoomBlurPreview(ink))
+        return;
     const auto& bounds = ink.bounds;
     Gdiplus::Pen pen(ColorFromColorRef(ink.color), static_cast<Gdiplus::REAL>(ink.penWidth));
     pen.SetLineCap(Gdiplus::LineCapRound, Gdiplus::LineCapRound, Gdiplus::DashCapRound);
@@ -6890,25 +7076,48 @@ void PrepareStaticZoomOverlay(const D2D1_RECT_F& source, const POINT* cursor,
     }
 }
 
-void AddStaticZoomLine(POINT start, POINT end)
+void AddStaticZoomLine(POINT start, POINT end, bool strokeStart = false)
 {
-    if (g_staticZoomOverlayActive)
-        g_staticZoomInk.push_back({ 0, { start.x, start.y, end.x, end.y }, g_PenColor, g_PenWidth });
+    if (!g_staticZoomOverlayActive)
+        return;
+    StaticZoomInk ink{ 0, { start.x, start.y, end.x, end.y }, g_PenColor, g_PenWidth };
+    ink.strokeStart = strokeStart;
+    if (IsStaticZoomBaseInk(ink))
+        ApplyStaticZoomBaseInk(ink);
+    g_staticZoomInk.push_back(std::move(ink));
 }
 
 void SetStaticZoomShape(DWORD shape, const RECT& bounds, bool preview)
 {
     if (!g_staticZoomOverlayActive)
         return;
+    const bool hadPreview = g_staticZoomShapePreview;
     if (g_staticZoomShapePreview)
     {
+        const auto& previous = g_staticZoomInk.back();
+        if (IsStaticZoomBaseInk(previous) && !IsStaticZoomBlurPreview(previous) &&
+            g_staticZoomBaseBits && g_staticZoomBaseSnapshot.size() == GetStaticZoomBaseSize())
+        {
+            GdiFlush();
+            memcpy(g_staticZoomBaseBits, g_staticZoomBaseSnapshot.data(), g_staticZoomBaseSnapshot.size());
+        }
         g_staticZoomInk.pop_back();
         RedrawStaticZoomOverlay();
     }
     g_staticZoomShapePreview = false;
     if (bounds.left != bounds.right || bounds.top != bounds.bottom)
     {
-        g_staticZoomInk.push_back({ shape, bounds, g_PenColor, g_PenWidth });
+        StaticZoomInk ink{ shape, bounds, g_PenColor, g_PenWidth };
+        ink.preview = preview;
+        if (IsStaticZoomBaseInk(ink))
+        {
+            // Previews are applied to the base image, so keep the pre-shape image to undo each one.
+            if (!hadPreview && EnsureStaticZoomBase())
+                SnapshotStaticZoomBase();
+            if (!IsStaticZoomBlurPreview(ink))
+                ApplyStaticZoomBaseInk(ink);
+        }
+        g_staticZoomInk.push_back(std::move(ink));
         g_staticZoomShapePreview = preview;
     }
 }
@@ -9984,12 +10193,10 @@ LRESULT APIENTRY MainWndProc(
                     }
 
                     DestroyStaticZoomOverlay();
-                    // Highlight and blur blend against the raster capture, so they can't use the overlay.
                     if( savedScreenBits && hbmpCompat &&
-                        !( GetWindowLongPtr( hWnd, GWL_EXSTYLE ) & WS_EX_LAYERED ) &&
-                        !PEN_COLOR_HIGHLIGHT( g_PenColor ) && ( g_PenColor & 0xFFFFFF ) != COLOR_BLUR )
+                        !( GetWindowLongPtr( hWnd, GWL_EXSTYLE ) & WS_EX_LAYERED ) )
                     {
-                        const bool overlay = CreateStaticZoomOverlay(hdcScreen, width, height);
+                        const bool overlay = CreateStaticZoomOverlay(hdcScreen, width, height, savedScreenBits);
                         g_GpuZoomPresenter.SetSource(overlay ? savedScreenBits : screenCompatBits,
                                                      width, height, width * 4);
                     }
@@ -10689,10 +10896,6 @@ LRESULT APIENTRY MainWndProc(
                 }
                 // Save after applying the alpha so the highlight modifier persists.
                 reg.WriteRegSettings( RegSettings );
-                if( *penColor == COLOR_BLUR || PEN_COLOR_HIGHLIGHT(*penColor) )
-                {
-                    DisableStaticZoomOverlay(screenCompatBits, width, height);
-                }
                 hDrawingPen = CreatePen(PS_SOLID, g_PenWidth, *penColor & 0xFFFFFF);
 
                 SelectObject( hdcScreenCompat, hDrawingPen );
@@ -11247,7 +11450,7 @@ LRESULT APIENTRY MainWndProc(
                     InvalidateRect(hWnd, nullptr, FALSE);
                 if( !g_DrawingShape )
                 {
-                    AddStaticZoomLine(prevPt, prevPt);
+                    AddStaticZoomLine(prevPt, prevPt, true);
                 }
 
             } else {
@@ -12894,7 +13097,8 @@ LRESULT APIENTRY MainWndProc(
             RevealGdiSurface( hWnd, ps.rcPaint );
             OutputDebug( L"PAINT x: %d y: %d width: %d height: %d zoomLevel: %g\n",
                     cursorPos.x, cursorPos.y, width, height, zoomLevel );
-            HDC hdcZoomSource = g_staticZoomOverlayActive ? hdcScreenSaveCompat : hdcScreenCompat;
+            HDC hdcZoomSource = !g_staticZoomOverlayActive ? hdcScreenCompat :
+                g_hdcStaticZoomBase ? g_hdcStaticZoomBase : hdcScreenSaveCompat;
             auto overlaySource = GetZoomSource(zoomLevel, cursorPos, width, height, false);
 #if SCALE_HALFTONE
             SetStretchBltMode( hDc, zoomLevel == zoomTelescopeTarget ? HALFTONE : COLORONCOLOR );
