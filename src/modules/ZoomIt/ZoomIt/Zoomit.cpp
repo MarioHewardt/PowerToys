@@ -7139,17 +7139,28 @@ void DrawCursor( Gdiplus::Graphics& dstGraphics, POINT pt, float ZoomLevel, int 
     } else if( DrawHighlightedCursor( ZoomLevel, Width, Height )) {
 
         OutputDebug(L"DrawHighlightedCursor: %d %d %d %d\n", pt.x, pt.y, g_PenWidth, g_PenWidth);
-        Gdiplus::Pen pen(color, static_cast<Gdiplus::REAL>(g_PenWidth));
         Gdiplus::GraphicsPath path;
         path.StartFigure();
-        pen.SetLineJoin(Gdiplus::LineJoinRound);
         path.AddLine(static_cast<INT>(pt.x - CURSOR_ARM_LENGTH), pt.y, pt.x + CURSOR_ARM_LENGTH, pt.y);
         path.CloseFigure();
         path.StartFigure();
-        pen.SetLineJoin(Gdiplus::LineJoinRound);
         path.AddLine(static_cast<INT>(pt.x), pt.y - CURSOR_ARM_LENGTH, pt.x, pt.y + CURSOR_ARM_LENGTH);
         path.CloseFigure();
-        dstGraphics.DrawPath(&pen, &path);
+        if( PEN_COLOR_HIGHLIGHT( g_PenColor ) ) {
+
+            // A translucent cursor disappears on dark backgrounds, so outline it.
+            Gdiplus::Pen outline(Gdiplus::Color(255, 0, 0, 0), static_cast<Gdiplus::REAL>(g_PenWidth + 2));
+            outline.SetLineJoin(Gdiplus::LineJoinRound);
+            dstGraphics.DrawPath(&outline, &path);
+            Gdiplus::Pen pen(ColorFromColorRef(g_PenColor | 0xFF000000), static_cast<Gdiplus::REAL>(g_PenWidth));
+            pen.SetLineJoin(Gdiplus::LineJoinRound);
+            dstGraphics.DrawPath(&pen, &path);
+        } else {
+
+            Gdiplus::Pen pen(color, static_cast<Gdiplus::REAL>(g_PenWidth));
+            pen.SetLineJoin(Gdiplus::LineJoinRound);
+            dstGraphics.DrawPath(&pen, &path);
+        }
 
     } else {
 
@@ -7157,6 +7168,18 @@ void DrawCursor( Gdiplus::Graphics& dstGraphics, POINT pt, float ZoomLevel, int 
 
         dstGraphics.FillEllipse(&solidBrush, static_cast<INT>(pt.x-g_PenWidth/2), static_cast<INT>(pt.y-g_PenWidth/2),
                     static_cast<INT>(g_PenWidth), static_cast<INT>(g_PenWidth));
+        if( PEN_COLOR_HIGHLIGHT( g_PenColor ) ) {
+
+            // A translucent cursor disappears on dark backgrounds, so outline it.
+            const Gdiplus::RectF bounds(static_cast<Gdiplus::REAL>(static_cast<INT>(pt.x - g_PenWidth / 2)),
+                                        static_cast<Gdiplus::REAL>(static_cast<INT>(pt.y - g_PenWidth / 2)),
+                                        static_cast<Gdiplus::REAL>(g_PenWidth),
+                                        static_cast<Gdiplus::REAL>(g_PenWidth));
+            Gdiplus::Pen outline(Gdiplus::Color(255, 0, 0, 0), 1.0f);
+            dstGraphics.DrawEllipse(&outline, bounds.X - 1, bounds.Y - 1, bounds.Width + 2, bounds.Height + 2);
+            Gdiplus::Pen ring(ColorFromColorRef(g_PenColor | 0xFF000000), 1.0f);
+            dstGraphics.DrawEllipse(&ring, bounds);
+        }
     }
 }
 
@@ -9961,8 +9984,10 @@ LRESULT APIENTRY MainWndProc(
                     }
 
                     DestroyStaticZoomOverlay();
+                    // Highlight and blur blend against the raster capture, so they can't use the overlay.
                     if( savedScreenBits && hbmpCompat &&
-                        !( GetWindowLongPtr( hWnd, GWL_EXSTYLE ) & WS_EX_LAYERED ) )
+                        !( GetWindowLongPtr( hWnd, GWL_EXSTYLE ) & WS_EX_LAYERED ) &&
+                        !PEN_COLOR_HIGHLIGHT( g_PenColor ) && ( g_PenColor & 0xFFFFFF ) != COLOR_BLUR )
                     {
                         const bool overlay = CreateStaticZoomOverlay(hdcScreen, width, height);
                         g_GpuZoomPresenter.SetSource(overlay ? savedScreenBits : screenCompatBits,
@@ -10646,7 +10671,6 @@ LRESULT APIENTRY MainWndProc(
                     break;
                 }
 
-                reg.WriteRegSettings( RegSettings );
                 DeleteObject( hDrawingPen );
                 SetTextColor( hdcScreenCompat, *penColor );
 
@@ -10663,6 +10687,8 @@ LRESULT APIENTRY MainWndProc(
                     }
                     *penColor |= (0xFF << 24);
                 }
+                // Save after applying the alpha so the highlight modifier persists.
+                reg.WriteRegSettings( RegSettings );
                 if( *penColor == COLOR_BLUR || PEN_COLOR_HIGHLIGHT(*penColor) )
                 {
                     DisableStaticZoomOverlay(screenCompatBits, width, height);
