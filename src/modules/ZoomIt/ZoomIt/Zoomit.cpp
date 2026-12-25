@@ -13329,6 +13329,25 @@ LRESULT APIENTRY MainWndProc(
 
 //----------------------------------------------------------------------------
 //
+// MagnifierSubclassProc
+//
+// The magnifier control posts WM_QUIT when it sees a console connect or
+// disconnect session change (e.g. an RDP connection), which would end
+// ZoomIt's message loop, so keep those notifications from reaching it.
+//
+//----------------------------------------------------------------------------
+LRESULT CALLBACK MagnifierSubclassProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam,
+                                       UINT_PTR, DWORD_PTR)
+{
+    if( message == WM_WTSSESSION_CHANGE )
+    {
+        return 0;
+    }
+    return DefSubclassProc( hWnd, message, wParam, lParam );
+}
+
+//----------------------------------------------------------------------------
+//
 // LiveZoomWndProc
 //
 //----------------------------------------------------------------------------
@@ -13371,6 +13390,10 @@ LRESULT CALLBACK LiveZoomWndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM 
                                         TEXT("MagnifierWindow"),
                                         WS_CHILD | MS_SHOWMAGNIFIEDCURSOR | WS_VISIBLE,
                                         0, 0, 0, 0, hWnd, NULL, g_hInstance, NULL );
+            if( g_hWndLiveZoomMag )
+            {
+                SetWindowSubclass( g_hWndLiveZoomMag, MagnifierSubclassProc, 0, 0 );
+            }
         }
         if( !magnificationInitialized || (!g_fullScreenWorkaround && g_hWndLiveZoomMag == nullptr) )
         {
