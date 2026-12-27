@@ -160,10 +160,12 @@ static HBITMAP StitchPanoramaFrames( const std::vector<HBITMAP>& frames,
 static bool RunPanoramaCaptureCommon( HWND hWnd, bool saveToFile );
 
 //----------------------------------------------------------------------------
-// Lightweight parallel_for using std::thread.
+// Lightweight parallel_for on the Windows thread pool.
 // Distributes [begin, end) work items across up to hardware_concurrency
-// threads using atomic work-stealing.  Falls back to serial execution
-// for single items or single-core machines.
+// workers using atomic work-stealing.  The stitcher calls this several
+// times per frame pair, so reusing pool threads instead of creating new
+// threads on every call matters.  Falls back to serial execution for
+// single items or single-core machines.
 //----------------------------------------------------------------------------
 template<typename Func>
 static void parallel_for( int begin, int end, const Func& body )
@@ -179,24 +181,38 @@ static void parallel_for( int begin, int end, const Func& body )
             body( i );
         return;
     }
-    std::vector<std::thread> threads( numThreads - 1 );
-    std::atomic<int> nextIndex( begin );
-    auto worker = [&]()
-    {
-        for( ;; )
-        {
-            const int i = nextIndex.fetch_add( 1 );
-            if( i >= end )
-                break;
-            body( i );
-        }
 
-    };
-    for( auto& t : threads )
-        t = std::thread( worker );
-    worker();
-    for( auto& t : threads )
-        t.join();
+    struct Context
+    {
+        std::atomic<int> nextIndex;
+        int end;
+        const Func* body;
+        void Run()
+        {
+            for( ;; )
+            {
+                const int i = nextIndex.fetch_add( 1 );
+                if( i >= end )
+                    break;
+                ( *body )( i );
+            }
+        }
+    } context{ { begin }, end, &body };
+
+    PTP_WORK work = CreateThreadpoolWork( []( PTP_CALLBACK_INSTANCE, PVOID parameter, PTP_WORK )
+    {
+        static_cast<Context*>( parameter )->Run();
+    }, &context, nullptr );
+    if( work == nullptr )
+    {
+        context.Run();
+        return;
+    }
+    for( int t = 1; t < numThreads; ++t )
+        SubmitThreadpoolWork( work );
+    context.Run();
+    WaitForThreadpoolWorkCallbacks( work, FALSE );
+    CloseThreadpoolWork( work );
 }
 
 //----------------------------------------------------------------------------
@@ -3731,13 +3747,16 @@ static FixedOverlayMask BuildFixedOverlayMask( const std::vector<size_t>& compos
                 diagnostics->pairCount++;
             }
 
-            for( int tileY = 0; tileY < mask.tileRows; ++tileY )
+            // Tile rows touch disjoint counters, so they can run in parallel.
+            std::atomic<int> informativeComparisons{ 0 };
+            parallel_for( 0, mask.tileRows, [&]( int tileY )
             {
                 const int startY = tileY * mask.tileHeight;
                 const int currentTileHeight = min( mask.tileHeight, frameHeight - startY );
                 if( currentTileHeight < mask.tileHeight / 2 )
-                    continue;
+                    return;
 
+                int rowInformative = 0;
                 for( int tileX = 0; tileX < mask.tileCols; ++tileX )
                 {
                     const int startX = tileX * mask.tileWidth;
@@ -3745,36 +3764,53 @@ static FixedOverlayMask BuildFixedOverlayMask( const std::vector<size_t>& compos
                     if( currentTileWidth < mask.tileWidth / 2 )
                         continue;
 
-                    const int shiftedX = startX + cumulativeStep.x;
-                    const int shiftedY = startY + cumulativeStep.y;
+                    // Compare the current tile with where its content sat in the
+                    // previous frame.  Near the trailing edge that position is
+                    // outside the frame, so compare in reverse instead (the
+                    // previous tile against where its content moved to);
+                    // otherwise overlays anchored near that edge are only
+                    // partially detected.
+                    bool reverse = false;
+                    int shiftedX = startX + cumulativeStep.x;
+                    int shiftedY = startY + cumulativeStep.y;
                     if( shiftedX < 0 || shiftedY < 0 ||
                         shiftedX + currentTileWidth > frameWidth ||
                         shiftedY + currentTileHeight > frameHeight )
                     {
-                        continue;
+                        reverse = true;
+                        shiftedX = startX - cumulativeStep.x;
+                        shiftedY = startY - cumulativeStep.y;
+                        if( shiftedX < 0 || shiftedY < 0 ||
+                            shiftedX + currentTileWidth > frameWidth ||
+                            shiftedY + currentTileHeight > frameHeight )
+                        {
+                            continue;
+                        }
                     }
+                    const std::vector<BYTE>& tilePixels = reverse ? prevPixels : currPixels;
+                    const std::vector<BYTE>& tileLuma = reverse ? prevLuma : currLuma;
+                    const std::vector<BYTE>& otherPixels = reverse ? currPixels : prevPixels;
+                    const std::vector<BYTE>& otherLuma = reverse ? currLuma : prevLuma;
 
-                    const int currTileEnergy = ComputeTileEdgeEnergy( currLuma, frameWidth, frameHeight, startX, startY, currentTileWidth, currentTileHeight );
-                    const int prevShiftedEnergy = ComputeTileEdgeEnergy( prevLuma, frameWidth, frameHeight, shiftedX, shiftedY, currentTileWidth, currentTileHeight );
+                    const int currTileEnergy = ComputeTileEdgeEnergy( tileLuma, frameWidth, frameHeight, startX, startY, currentTileWidth, currentTileHeight );
+                    const int prevShiftedEnergy = ComputeTileEdgeEnergy( otherLuma, frameWidth, frameHeight, shiftedX, shiftedY, currentTileWidth, currentTileHeight );
                     const int informativeEnergy = max( currTileEnergy, prevShiftedEnergy );
                     const int informativeEnergyThreshold = max( 180, ( currentTileWidth * currentTileHeight ) / 2 );
-                    if( informativeEnergy < informativeEnergyThreshold )
-                        continue;
 
-                    const int sameDiff = ComputeTileAverageRgbDifference( currPixels,
+                    const int sameDiff = ComputeTileAverageRgbDifference( tilePixels,
                                                                           startX,
                                                                           startY,
-                                                                          prevPixels,
+                                                                          otherPixels,
                                                                           startX,
                                                                           startY,
                                                                           frameWidth,
                                                                           frameHeight,
                                                                           currentTileWidth,
                                                                           currentTileHeight );
-                    const int shiftedDiff = ComputeTileAverageRgbDifference( currPixels,
+                    const int shiftedDiff = ComputeTileAverageRgbDifference( tilePixels,
                                                                              startX,
                                                                              startY,
-                                                                             prevPixels,
+                                                                             otherPixels,
                                                                              shiftedX,
                                                                              shiftedY,
                                                                              frameWidth,
@@ -3796,20 +3832,18 @@ static FixedOverlayMask BuildFixedOverlayMask( const std::vector<size_t>& compos
 
                     const size_t tileIndex = static_cast<size_t>( tileY ) * static_cast<size_t>( mask.tileCols ) + static_cast<size_t>( tileX );
                     supportCount[tileIndex]++;
-                    if( diagnostics != nullptr )
-                    {
-                        diagnostics->informativeTileComparisons++;
-                    }
+                    rowInformative++;
 
                     if( sameDiff <= 18 && shiftedDiff >= sameDiff + 12 && shiftedDiff >= ( sameDiff * 2 ) + 6 )
                     {
                         // Require meaningful content at the stationary position in both
                         // frames.  Two featureless dark tiles trivially have sameDiff ≈ 0
-                        // and would false-positive as "fixed overlay."
-                        const int prevStationaryEnergy = ComputeTileEdgeEnergy( prevLuma, frameWidth, frameHeight,
+                        // and would false-positive as "fixed overlay."  Flat solid
+                        // overlays qualify through the same low-energy bypass as above.
+                        const int prevStationaryEnergy = ComputeTileEdgeEnergy( otherLuma, frameWidth, frameHeight,
                                                                                 startX, startY,
                                                                                 currentTileWidth, currentTileHeight );
-                        if( max( currTileEnergy, prevStationaryEnergy ) >= informativeEnergyThreshold )
+                        if( max( currTileEnergy, prevStationaryEnergy ) >= informativeEnergyThreshold || lowEnergyBypass )
                         {
                             stationaryWins[tileIndex]++;
                         }
@@ -3819,6 +3853,14 @@ static FixedOverlayMask BuildFixedOverlayMask( const std::vector<size_t>& compos
                         scrolledWins[tileIndex]++;
                     }
                 }
+                if( rowInformative != 0 )
+                {
+                    informativeComparisons.fetch_add( rowInformative, std::memory_order_relaxed );
+                }
+            } );
+            if( diagnostics != nullptr )
+            {
+                diagnostics->informativeTileComparisons += informativeComparisons.load();
             }
         }
     }
@@ -4015,6 +4057,13 @@ static FixedOverlayMask BuildFixedOverlayMask( const std::vector<size_t>& compos
     int maskedTileCount = 0;
     if( denseBounds )
     {
+        // Overlay edges rarely align with tiles, and partially covered edge
+        // tiles never look stationary, so grow the bounds by one tile; the
+        // masked content is recovered from other frames.
+        minTileX = max( 0, minTileX - 1 );
+        minTileY = max( 0, minTileY - 1 );
+        maxTileX = min( mask.tileCols - 1, maxTileX + 1 );
+        maxTileY = min( mask.tileRows - 1, maxTileY + 1 );
         for( int tileY = minTileY; tileY <= maxTileY; ++tileY )
         {
             for( int tileX = minTileX; tileX <= maxTileX; ++tileX )
@@ -4170,6 +4219,12 @@ skipTileMasking:
                     const int x = hx * 2;
                     const int prevX = x + stepX;
                     if( prevX < 0 || prevX >= frameWidth )
+                        continue;
+
+                    // A known overlay at the shifted position leaves residual
+                    // one step away from it, which would be mistaken for a
+                    // second overlay.
+                    if( maskedTileCount > 0 && mask.IsMaskedPixel( prevX, prevY ) )
                         continue;
 
                     const size_t ci = ( static_cast<size_t>( y ) * frameWidth + x ) * 4;
@@ -4568,6 +4623,51 @@ static double ComputeMaskedZNCC( const BYTE* prevLuma, const BYTE* currLuma,
             iSumA2 += static_cast<__int64>( a2Buf[0] ) + a2Buf[1] + a2Buf[2] + a2Buf[3];
             iSumB2 += static_cast<__int64>( b2Buf[0] ) + b2Buf[1] + b2Buf[2] + b2Buf[3];
         }
+
+        for( ; x < xSpan; ++x )
+        {
+            if( !pMask[x] && !cMask[x] )
+                continue;
+
+            const int a = static_cast<int>( pLuma[x] );
+            const int b = static_cast<int>( cLuma[x] );
+            iSumA  += a;
+            iSumB  += b;
+            iSumAB += a * b;
+            iSumA2 += a * a;
+            iSumB2 += b * b;
+            n++;
+        }
+#elif defined(_M_ARM64)
+        uint32x4_t vSumAB = vdupq_n_u32( 0 );
+        uint32x4_t vSumA2 = vdupq_n_u32( 0 );
+        uint32x4_t vSumB2 = vdupq_n_u32( 0 );
+        int x = 0;
+        for( ; x + 16 <= xSpan; x += 16 )
+        {
+            const uint8x16_t mInf = vorrq_u8( vld1q_u8( pMask + x ), vld1q_u8( cMask + x ) );
+            const uint8x16_t mActive = vcgtq_u8( mInf, vdupq_n_u8( 0 ) );
+            if( vmaxvq_u8( mActive ) == 0 )
+            {
+                continue;
+            }
+
+            const uint8x16_t aMasked = vandq_u8( vld1q_u8( pLuma + x ), mActive );
+            const uint8x16_t bMasked = vandq_u8( vld1q_u8( cLuma + x ), mActive );
+            iSumA += vaddlvq_u8( aMasked );
+            iSumB += vaddlvq_u8( bMasked );
+            n += vaddlvq_u8( vshrq_n_u8( mActive, 7 ) );
+
+            vSumAB = vpadalq_u16( vSumAB, vmull_u8( vget_low_u8( aMasked ), vget_low_u8( bMasked ) ) );
+            vSumAB = vpadalq_u16( vSumAB, vmull_high_u8( aMasked, bMasked ) );
+            vSumA2 = vpadalq_u16( vSumA2, vmull_u8( vget_low_u8( aMasked ), vget_low_u8( aMasked ) ) );
+            vSumA2 = vpadalq_u16( vSumA2, vmull_high_u8( aMasked, aMasked ) );
+            vSumB2 = vpadalq_u16( vSumB2, vmull_u8( vget_low_u8( bMasked ), vget_low_u8( bMasked ) ) );
+            vSumB2 = vpadalq_u16( vSumB2, vmull_high_u8( bMasked, bMasked ) );
+        }
+        iSumAB += static_cast<__int64>( vaddlvq_u32( vSumAB ) );
+        iSumA2 += static_cast<__int64>( vaddlvq_u32( vSumA2 ) );
+        iSumB2 += static_cast<__int64>( vaddlvq_u32( vSumB2 ) );
 
         for( ; x < xSpan; ++x )
         {
@@ -6347,6 +6447,31 @@ static bool FindBestFrameShiftVerticalOnly( const std::vector<BYTE>& previousPix
                         samples++;
                     }
                 }
+#elif defined(_M_ARM64)
+                int xi = 0;
+                for( ; xi + 16 <= xSpan; xi += 16 )
+                {
+                    const uint8x16_t mInf = vorrq_u8( vld1q_u8( prevMaskBase + xi ), vld1q_u8( currMaskBase + xi ) );
+                    const uint8x16_t mActive = vcgtq_u8( mInf, vdupq_n_u8( 0 ) );
+                    if( vmaxvq_u8( mActive ) == 0 )
+                    {
+                        continue;
+                    }
+
+                    const uint8x16_t absDiff = vabdq_u8( vld1q_u8( pBase + xi ), vld1q_u8( cBase + xi ) );
+                    rowDiff += vaddlvq_u8( vandq_u8( absDiff, mActive ) );
+                    samples += vaddlvq_u8( vshrq_n_u8( mActive, 7 ) );
+                }
+
+                for( ; xi < xSpan; ++xi )
+                {
+                    if( prevMaskBase[xi] || currMaskBase[xi] )
+                    {
+                        rowDiff += static_cast<unsigned __int64>(
+                            abs( static_cast<int>( pBase[xi] ) - static_cast<int>( cBase[xi] ) ) );
+                        samples++;
+                    }
+                }
 #else
                 for( int xi = 0; xi < xSpan; ++xi )
                 {
@@ -7517,6 +7642,62 @@ static bool FindBestFrameShift( const std::vector<BYTE>& previousPixels,
     return true;
 }
 
+// Edge-sample overlap verification.  Periodic content (lists, tables) lets
+// the shift matchers lock onto a look-alike row one period away; the
+// alias lines up the layout but not the text, so comparing only edge
+// pixels across the full overlap separates the true shift from aliases.
+static void CollectOverlapEdgeSamples( const std::vector<BYTE>& luma,
+                                       int frameWidth,
+                                       int frameHeight,
+                                       std::vector<POINT>& samples )
+{
+    samples.clear();
+    for( int y = 0; y < frameHeight - 1; ++y )
+    {
+        const BYTE* row = luma.data() + static_cast<size_t>( y ) * frameWidth;
+        const BYTE* next = row + frameWidth;
+        for( int x = 0; x < frameWidth - 1; x += 2 )
+        {
+            const int gradient = abs( row[x] - row[x + 1] ) + abs( row[x] - next[x] );
+            if( gradient >= 32 )
+            {
+                samples.push_back( { x, y } );
+            }
+        }
+    }
+}
+
+static double MeasureOverlapEdgeMismatch( const std::vector<POINT>& samples,
+                                          size_t sampleStride,
+                                          const std::vector<BYTE>& previousLuma,
+                                          const std::vector<BYTE>& currentLuma,
+                                          int frameWidth,
+                                          int frameHeight,
+                                          int dx,
+                                          int dy,
+                                          int& comparedCount )
+{
+    comparedCount = 0;
+    int mismatches = 0;
+    for( size_t s = 0; s < samples.size(); s += sampleStride )
+    {
+        const int cx = samples[s].x + dx;
+        const int cy = samples[s].y + dy;
+        if( cx < 0 || cy < 0 || cx >= frameWidth || cy >= frameHeight )
+        {
+            continue;
+        }
+        comparedCount++;
+        const int previousValue = previousLuma[static_cast<size_t>( samples[s].y ) * frameWidth + samples[s].x];
+        const int currentValue = currentLuma[static_cast<size_t>( cy ) * frameWidth + cx];
+        if( abs( previousValue - currentValue ) > 24 )
+        {
+            mismatches++;
+        }
+    }
+    return comparedCount > 0 ? static_cast<double>( mismatches ) / comparedCount : 1.0;
+}
+
 static HBITMAP StitchPanoramaFrames(const std::vector<HBITMAP>& frames,
                                     bool lowContrastMode,
                                     std::function<bool(int)> progressCallback,
@@ -7614,6 +7795,8 @@ static HBITMAP StitchPanoramaFrames(const std::vector<HBITMAP>& frames,
     int consecutiveNonDupRejectCount = 0;
     int consecutiveSpikeRejectCount = 0;
     int consecutiveMomentumCollapseCount = 0;
+    std::vector<POINT> edgeSamples;
+    size_t edgeSampleRefIdx = SIZE_MAX;
 
     int minX = 0;
     int minY = 0;
@@ -8649,25 +8832,34 @@ static HBITMAP StitchPanoramaFrames(const std::vector<HBITMAP>& frames,
                 const bool anchorConfident = bestMatchMAD < 30.0 && separation > 5.0;
                 const bool anchorDiffers = anchorScrollDy != dy;
                 const bool anchorSmaller = abs( anchorScrollDy ) < abs( dy );
-                const bool matcherWorse = matcherAnchorMAD > bestMatchMAD + 3.0;
+                // When the anchor row scrolls out of view at the matcher's
+                // shift there is no direct evidence against the matcher, and
+                // the anchor's best match may be a look-alike row (e.g. the
+                // next row of a table), so require a near-exact anchor match.
+                const bool matcherVisible = matcherAnchorMAD < 9999.0;
+                const bool matcherWorse = matcherVisible ? matcherAnchorMAD > bestMatchMAD + 3.0
+                                                         : bestMatchMAD < 1.0;
 
                 if( anchorConfident && anchorDiffers && anchorSmaller && matcherWorse )
                 {
                     const int absMatcher = abs( dy );
                     const int absAnchor  = abs( anchorScrollDy );
+                    const bool sameDirection = (dy > 0 && anchorScrollDy > 0) || (dy < 0 && anchorScrollDy < 0);
+
                     // Don't override to zero — if the anchor thinks the
                     // frame is stationary but the matcher found a real
                     // shift, this is almost certainly a content-repeat
                     // false positive on repetitive/constant content.
                     // Truly stationary frames are already caught by
                     // duplicate detection before reaching this point.
-                    const bool largeHarmonicCorrection = absMatcher > 0 && absAnchor > 0 && absAnchor * 2 < absMatcher;
+                    // Harmonic aliases share the scroll direction; a sign
+                    // flip is a periodic-content false match instead.
+                    const bool largeHarmonicCorrection = sameDirection && absMatcher > 0 && absAnchor > 0 && absAnchor * 2 < absMatcher;
 
                     // Also correct small same-direction misalignments (off-by-1/2)
                     // where the anchor's per-row signature matching is more precise
                     // than the global correlation matcher.  Restricted to same-sign
                     // shifts to avoid applying sign inversions on ambiguous content.
-                    const bool sameDirection = (dy > 0 && anchorScrollDy > 0) || (dy < 0 && anchorScrollDy < 0);
                     const bool smallCorrection = sameDirection && (absMatcher - absAnchor) <= 2;
 
                     StitchLog( L"[Panorama/Stitch] Frame %zu AnchorOverride: matcherDy=%d anchorDy=%d anchorMAD=%.2f matcherMAD=%.2f secondMAD=%.2f sep=%.1f anchorY=%d anchorVar=%.0f constFrac=%.2f inverted=%d largeHarmonic=%d smallCorr=%d\n",
@@ -8705,6 +8897,121 @@ static HBITMAP StitchPanoramaFrames(const std::vector<HBITMAP>& frames,
                 }
             }
         }
+
+        // Overlap verification: if the chosen shift leaves many edge pixels
+        // mismatched while another shift lines up almost perfectly, the
+        // matcher picked a periodic alias (e.g. one row of a list or table
+        // away), so switch to the shift that actually matches.  A shift
+        // that verifies clean is protected from later momentum heuristics.
+        auto verifyShiftByOverlap = [&]( const wchar_t* stage )
+        {
+            if( abs( dy ) < max( 1, abs( dx ) * 2 ) )
+            {
+                return;
+            }
+            const size_t refIdx = composedFrameIndices.back();
+            if( edgeSampleRefIdx != refIdx )
+            {
+                CollectOverlapEdgeSamples( frameLuma[refIdx], frameWidth, frameHeight, edgeSamples );
+                edgeSampleRefIdx = refIdx;
+            }
+            // Rank shifts by a smoothed mismatch rate so a clean match over a
+            // small overlap can beat a clearly wrong shift, without letting a
+            // tiny coincidental overlap displace a well-supported match.
+            auto smoothedMismatch = []( double mismatch, int count, double prior )
+            {
+                return ( mismatch * count + prior ) / ( count + prior );
+            };
+            const int minCompared = max( 200, static_cast<int>( edgeSamples.size() / 10 ) );
+            int chosenCount = 0;
+            const double chosenMismatch = MeasureOverlapEdgeMismatch( edgeSamples, 1, frameLuma[refIdx], frameLuma[i],
+                                                                      frameWidth, frameHeight, dx, dy, chosenCount );
+            if( chosenCount < 60 )
+            {
+                return;
+            }
+            if( chosenMismatch <= 0.005 && chosenCount >= minCompared )
+            {
+                anchorVerifiedShift = true;
+                return;
+            }
+            const double chosenScore = smoothedMismatch( chosenMismatch, chosenCount, 2.0 );
+            if( chosenScore <= 0.02 )
+            {
+                return;
+            }
+
+            // Coarse pass on a subset of samples, then re-measure the
+            // most promising shifts with every sample.
+            const size_t coarseStride = 8;
+            const int searchLimit = frameHeight - max( minProgress, frameHeight / 8 );
+            std::vector<std::pair<double, int>> coarse;
+            coarse.reserve( static_cast<size_t>( searchLimit ) * 2 );
+            for( int candDy = -searchLimit; candDy <= searchLimit; ++candDy )
+            {
+                if( abs( candDy ) < max( 2, minProgress / 2 ) )
+                {
+                    continue;
+                }
+                int count = 0;
+                const double mismatch = MeasureOverlapEdgeMismatch( edgeSamples, coarseStride, frameLuma[refIdx], frameLuma[i],
+                                                                    frameWidth, frameHeight, dx, candDy, count );
+                if( count >= 8 )
+                {
+                    coarse.push_back( { smoothedMismatch( mismatch, count, 2.0 / coarseStride ), candDy } );
+                }
+            }
+            const size_t refineCount = min( coarse.size(), static_cast<size_t>( 12 ) );
+            std::partial_sort( coarse.begin(), coarse.begin() + refineCount, coarse.end() );
+
+            double bestScore = chosenScore;
+            double bestMismatch = chosenMismatch;
+            std::vector<std::pair<double, int>> refined;
+            for( size_t c = 0; c < refineCount; ++c )
+            {
+                int count = 0;
+                const double mismatch = MeasureOverlapEdgeMismatch( edgeSamples, 1, frameLuma[refIdx], frameLuma[i],
+                                                                    frameWidth, frameHeight, dx, coarse[c].second, count );
+                if( count >= 60 )
+                {
+                    const double score = smoothedMismatch( mismatch, count, 2.0 );
+                    refined.push_back( { score, coarse[c].second } );
+                    if( score < bestScore )
+                    {
+                        bestScore = score;
+                        bestMismatch = mismatch;
+                    }
+                }
+            }
+
+            // Among near-equal matches prefer the one closest to the
+            // expected motion.
+            int verifiedDy = dy;
+            int verifiedDistance = INT_MAX;
+            for( const auto& candidate : refined )
+            {
+                if( candidate.first <= bestScore + 0.003 )
+                {
+                    const int distance = abs( candidate.second - ( expectedDy != 0 ? expectedDy : dy ) );
+                    if( distance < verifiedDistance )
+                    {
+                        verifiedDistance = distance;
+                        verifiedDy = candidate.second;
+                    }
+                }
+            }
+
+            const bool switchShift = verifiedDy != dy && bestScore <= 0.02 && bestScore * 3 <= chosenScore;
+            StitchLog( L"[Panorama/Stitch] Frame %zu OverlapVerify %s %s: dy=%d mismatch=%.3f score=%.3f best=%d mismatch=%.3f score=%.3f samples=%zu\n",
+                         i, stage, switchShift ? L"override" : L"kept", dy, chosenMismatch, chosenScore,
+                         verifiedDy, bestMismatch, bestScore, edgeSamples.size() );
+            if( switchShift )
+            {
+                dy = verifiedDy;
+                anchorVerifiedShift = true;
+            }
+        };
+        verifyShiftByOverlap( L"post-anchor" );
 
         // Early growth-outlier guard for low-entropy startup/recovery.
         // This catches the first large harmonic jump (e.g. 330 -> 800)
@@ -8916,6 +9223,8 @@ static HBITMAP StitchPanoramaFrames(const std::vector<HBITMAP>& frames,
             momentumCollapseNextExpectedDx = momentumCollapseDetectedDx;
             momentumCollapseNextExpectedDy = momentumCollapseDetectedDy;
         }
+
+        verifyShiftByOverlap( L"final" );
 
         int stepX = -dx;
         int stepY = -dy;
@@ -12250,38 +12559,24 @@ bool RunPanoramaStitchSelfTest()
                 BITMAP bm{};
                 if( GetObject( stitchedBitmap, sizeof( bm ), &bm ) )
                 {
-                    // With purely periodic content (period 60) the matcher
-                    // aliases most large steps down to ~60 regardless of the
-                    // true step size.  The stitched height is therefore much
-                    // smaller than the true canvas, typically ~1250-1350.
-                    //
-                    // With the largeHarmonicCorrection fix ENABLED, the
-                    // AnchorOverride corrects the harmonic-trap transition
-                    // (frame 5) from the large harmonic (~360) back to the
-                    // true offset (60), keeping the stitched height modest.
-                    //
-                    // With the fix DISABLED, the AnchorOverride detects the
-                    // error but does NOT correct it, so frame 5 is stitched
-                    // at dy=360, producing a canvas ~300px taller.
-                    //
-                    // Validate: height must be below the midpoint threshold
-                    // so the test passes with the fix and fails without it.
-                    const int maxHeightWithFix    = 1400;
-                    const int minHeightWithoutFix = 1500;
-                    (void)minHeightWithoutFix; // documentation only
+                    // The unique anchor rows (and the overlap verification
+                    // that compares edge pixels across the whole overlap)
+                    // let the stitcher resolve every transition, including
+                    // the one-period harmonic trap, to its true offset, so
+                    // the result must have the true canvas height.
+                    const int expectedHeight = frameHeight + totalScroll;
 
                     if( bm.bmWidth == frameWidth &&
-                        bm.bmHeight > frameHeight &&
-                        bm.bmHeight <= maxHeightWithFix )
+                        abs( bm.bmHeight - expectedHeight ) <= 2 )
                     {
                         passed = true;
                     }
                     else
                     {
-                        TestLog( L"[Panorama/Test] harmonic: size mismatch %dx%d expected width=%d height in (%d..%d]\n",
+                        TestLog( L"[Panorama/Test] harmonic: size mismatch %dx%d expected %dx%d\n",
                                      static_cast<int>( bm.bmWidth ),
                                      static_cast<int>( bm.bmHeight ),
-                                     frameWidth, frameHeight, maxHeightWithFix );
+                                     frameWidth, expectedHeight );
                     }
                 }
                 if( !selfTestDumpDirectory.empty() )
